@@ -27,7 +27,7 @@ import logging
 import os
 import time
 
-from bloodhound.ad.utils import CollectionException
+from bloodhound.ad.utils import ADUtils, CollectionException
 
 
 def checkpoint_path(prefix):
@@ -181,6 +181,59 @@ def clear_phase_outputs(filename):
             os.remove(name)
         except OSError:
             pass
+
+
+_DN_CACHE_PHASES = (
+    ('users', 'users.json', 'User'),
+    ('computers', 'computers.json', 'Computer'),
+    ('groups', 'groups.json', 'Group'),
+    ('ous', 'ous.json', 'OU'),
+    ('gpos', 'gpos.json', 'GPO'),
+    ('containers', 'containers.json', 'Container'),
+)
+
+
+def hydrate_dn_cache(addomain, prefix, timestamp):
+    """
+    Fill the in-memory DN cache from BloodHound JSON already on disk.
+
+    --resume skips the users phase, but dncache is not in the checkpoint.
+    Without this, every group member is an LDAP lookup and collection appears
+    to hang on groups.
+    """
+    loaded = 0
+    for meta_type, basename, object_type in _DN_CACHE_PHASES:
+        filename = output_filename(prefix, timestamp, basename)
+        if valid_phase_count(filename, meta_type) is None:
+            continue
+        for path in phase_part_paths(filename):
+            try:
+                with open(path, 'r', encoding='utf-8') as handle:
+                    payload = json.load(handle)
+            except (OSError, ValueError):
+                continue
+            for row in payload.get('data') or []:
+                if not isinstance(row, dict):
+                    continue
+                props = row.get('Properties') or {}
+                dn = props.get('distinguishedname') or props.get('distinguishedName')
+                oid = row.get('ObjectIdentifier')
+                if not dn or not oid:
+                    continue
+                link = {
+                    'ObjectIdentifier': oid,
+                    'ObjectType': object_type,
+                }
+                key = ADUtils.normalize_dn(dn)
+                if key:
+                    addomain.dncache[key] = link
+                    loaded += 1
+                raw = str(dn).upper()
+                if raw and raw != key:
+                    addomain.dncache[raw] = link
+    if loaded:
+        logging.info('Loaded %d objects into the DN cache from previous output', loaded)
+    return loaded
 
 
 def prepare_phase(resume, phase, filename, meta_type):

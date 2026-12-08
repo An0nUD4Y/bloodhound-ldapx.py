@@ -648,7 +648,7 @@ class ADDC(ADComputer):
                     "ObjectType": resolved_entry['type'].capitalize()
                 }
                 sidcache[resolved_entry['objectid']] = cacheitem
-                dncache[ADUtils.get_entry_property(lentry, 'distinguishedName').upper()] = cacheitem
+                dncache[ADUtils.normalize_dn(ADUtils.get_entry_property(lentry, 'distinguishedName'))] = cacheitem
         return dncache, sidcache
 
     def get_groups(self, include_properties=False, acl=False, guid_prefix=None):
@@ -814,7 +814,7 @@ class ADDC(ADComputer):
                 "ObjectIdentifier": resolved_entry['objectid'],
                 "ObjectType": resolved_entry['type'].capitalize()
             }
-            self.ad.dncache[ADUtils.get_entry_property(entry, 'distinguishedName', '').upper()] = cacheitem
+            self.ad.dncache[ADUtils.normalize_dn(ADUtils.get_entry_property(entry, 'distinguishedName', ''))] = cacheitem
             # This list is used to process computers later on
             self.ad.computers[ADUtils.get_entry_property(entry, 'distinguishedName', '')] = entry
             self.ad.computersidcache.put(ADUtils.get_entry_property(entry, 'dNSHostname', '').lower(), entry['attributes']['objectSid'])
@@ -1079,21 +1079,32 @@ class AD(object):
 
 
     def get_dn_from_cache_or_ldap(self, distinguishedname):
-        try:
-            linkentry = self.dncache[distinguishedname.upper()]
-        except KeyError:
-            use_gc = ADUtils.ldap2domain(distinguishedname).lower() != self.domain.lower()
-            qobject = self.objectresolver.resolve_distinguishedname(distinguishedname, use_gc=use_gc)
-            if qobject is None:
-                return None
-            resolved_entry = ADUtils.resolve_ad_entry(qobject)
-            if not resolved_entry['objectid']:
-                return None
-            linkentry = {
-                "ObjectIdentifier": resolved_entry['objectid'],
-                "ObjectType": resolved_entry['type'].capitalize()
-            }
-            self.dncache[distinguishedname.upper()] = linkentry
+        if not distinguishedname:
+            return None
+        keys = []
+        normalized = ADUtils.normalize_dn(distinguishedname)
+        if normalized:
+            keys.append(normalized)
+        raw = distinguishedname.upper() if isinstance(distinguishedname, str) else str(distinguishedname).upper()
+        if raw and raw not in keys:
+            keys.append(raw)
+        for key in keys:
+            linkentry = self.dncache.get(key)
+            if linkentry is not None:
+                return linkentry
+        use_gc = ADUtils.ldap2domain(distinguishedname).lower() != self.domain.lower()
+        qobject = self.objectresolver.resolve_distinguishedname(distinguishedname, use_gc=use_gc)
+        if qobject is None:
+            return None
+        resolved_entry = ADUtils.resolve_ad_entry(qobject)
+        if not resolved_entry['objectid']:
+            return None
+        linkentry = {
+            "ObjectIdentifier": resolved_entry['objectid'],
+            "ObjectType": resolved_entry['type'].capitalize()
+        }
+        for key in keys:
+            self.dncache[key] = linkentry
         return linkentry
 
 """

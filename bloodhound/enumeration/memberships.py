@@ -32,7 +32,7 @@ from bloodhound.ad.structures import LDAP_SID
 from bloodhound.enumeration.acls import AclEnumerator, parse_binary_acl
 from bloodhound.enumeration.outputworker import OutputWorker
 from bloodhound.enumeration.resume import (
-    GUID_SLICES, concat_slice_files, finish_phase, output_filename, prepare_phase,
+    GUID_SLICES, concat_slice_files, finish_phase, hydrate_dn_cache, output_filename, prepare_phase,
     remove_output, slice_output_path,
 )
 
@@ -289,7 +289,7 @@ class MembershipEnumerator(object):
             "ObjectIdentifier": resolved_entry['objectid'],
             "ObjectType": resolved_entry['type'].capitalize()
         }
-        self.addomain.dncache[entry['dn'].upper()] = linkentry
+        self.addomain.dncache[ADUtils.normalize_dn(entry['dn'])] = linkentry
         if acl:
             if self.disable_pooling:
                 self.process_acldata(parse_binary_acl(user, 'user', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map))
@@ -383,7 +383,14 @@ class MembershipEnumerator(object):
                 group['Properties']['whencreated'] = whencreated
             else:
                 group['Properties']['whencreated'] = calendar.timegm(whencreated.timetuple())
-        for member in entry['attributes']['member']:
+        members = ADUtils.get_entry_property(entry, 'member', default=[])
+        if members is None:
+            members = []
+        elif isinstance(members, str):
+            members = [members]
+        if len(members) >= 100:
+            logging.info('Resolving %d members of %s', len(members), group['Properties']['name'])
+        for member in members:
             resolved_member = self.get_membership(member)
             if resolved_member:
                 group['Members'].append(resolved_member)
@@ -391,7 +398,7 @@ class MembershipEnumerator(object):
             "ObjectIdentifier": group['ObjectIdentifier'],
             "ObjectType": 'Group'
         }
-        self.addomain.dncache[ADUtils.get_entry_property(entry, 'distinguishedName').upper()] = link_output
+        self.addomain.dncache[ADUtils.normalize_dn(ADUtils.get_entry_property(entry, 'distinguishedName'))] = link_output
         if acl:
             if self.disable_pooling:
                 self.process_acldata(parse_binary_acl(group, 'group', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map))
@@ -563,7 +570,7 @@ class MembershipEnumerator(object):
             "ObjectIdentifier": gpo['ObjectIdentifier'],
             "ObjectType": "GPO",
         }
-        self.addomain.dncache[ADUtils.get_entry_property(entry, 'distinguishedName').upper()] = link_output
+        self.addomain.dncache[ADUtils.normalize_dn(ADUtils.get_entry_property(entry, 'distinguishedName'))] = link_output
         if acl:
             if self.disable_pooling:
                 self.process_acldata(parse_binary_acl(gpo, 'gpo', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map))
@@ -682,7 +689,7 @@ class MembershipEnumerator(object):
             "ObjectIdentifier": ou['ObjectIdentifier'],
             "ObjectType": 'OU'
         }
-        self.addomain.dncache[ADUtils.get_entry_property(entry, 'distinguishedName').upper()] = link_output
+        self.addomain.dncache[ADUtils.normalize_dn(ADUtils.get_entry_property(entry, 'distinguishedName'))] = link_output
 
         # If we are enumerating ACLs, we break out of the loop here
         # this is because parsing ACLs is computationally heavy and therefor is done in subprocesses
@@ -749,7 +756,7 @@ class MembershipEnumerator(object):
             "ObjectIdentifier": container['ObjectIdentifier'],
             "ObjectType": 'container'
         }
-        self.addomain.dncache[ADUtils.get_entry_property(entry, 'distinguishedName').upper()] = link_output
+        self.addomain.dncache[ADUtils.normalize_dn(ADUtils.get_entry_property(entry, 'distinguishedName'))] = link_output
 
         # If we are enumerating ACLs, we break out of the loop here
         # this is because parsing ACLs is computationally heavy and therefor is done in subprocesses
@@ -998,6 +1005,7 @@ class MembershipEnumerator(object):
         """
         Run appropriate enumeration tasks
         """
+        hydrate_dn_cache(self.addomain, fileNamePrefix, timestamp)
         self.enumerate_users(timestamp, fileNamePrefix)
         self.enumerate_groups(timestamp, fileNamePrefix)
         if 'container' in self.collect:

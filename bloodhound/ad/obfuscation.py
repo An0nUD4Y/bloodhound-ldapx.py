@@ -538,17 +538,54 @@ def _should_skip_obfuscation(search_base, search_scope, search_filter=None, attr
         return True
     if _is_schema_nc_search(search_base):
         return True
-    return _is_schema_or_dsa_read(search_base, search_scope, search_filter, attributes)
+    if _is_schema_or_dsa_read(search_base, search_scope, search_filter, attributes):
+        return True
+    # member;range= follow-ups and single-object DN lookups must stay vanilla.
+    # COGDR/COX on those BASE searches is what hangs group collection on large
+    # groups (Corporate Users) and on every uncached member.
+    if _is_range_request(attributes):
+        logging.info('Fetching additional members of %s (LDAP range retrieval)', search_base)
+        return True
+    if _is_base_object_lookup(search_base, search_scope):
+        return True
+    return False
+
+
+def _is_base_object_lookup(search_base, search_scope):
+    from ldap3 import BASE
+    if search_scope not in (BASE, 0, 'BASE', 'baseObject'):
+        return False
+    return bool(search_base)
+
+
+def _attr_names(attributes):
+    if not attributes:
+        return []
+    if isinstance(attributes, str):
+        return [attributes]
+    try:
+        return list(attributes)
+    except TypeError:
+        return []
 
 
 def _is_range_request(attributes):
-    if not attributes:
-        return False
-    if isinstance(attributes, str):
-        attributes = [attributes]
     try:
-        for name in attributes:
+        for name in _attr_names(attributes):
             if name and ';range=' in str(name).lower():
+                return True
+    except TypeError:
+        return False
+    return False
+
+
+def _requests_member(attributes):
+    """True when this search asks for member, including member;range=."""
+    try:
+        for name in _attr_names(attributes):
+            if not name:
+                continue
+            if str(name).lower().split(';', 1)[0] == 'member':
                 return True
     except TypeError:
         return False
@@ -622,7 +659,7 @@ def install_ldapx_obfuscation(obfuscator):
         dummy_filter = search_filter
         if current is not None and not _should_skip_obfuscation(
                 search_base, search_scope, search_filter, attributes):
-            skip_attrlist = _is_range_request(attributes)
+            skip_attrlist = _is_range_request(attributes) or _requests_member(attributes)
             search_base, search_filter, attributes, compiled = current.transform(
                 search_base, search_filter, search_scope, attributes,
                 skip_attrlist=skip_attrlist)
@@ -703,6 +740,9 @@ def enable_ldap_socks(proxy_url):
         sock = socks.socksocket(*args, **kwargs)
         sock.set_proxy(socks.SOCKS5, proxy_host, proxy_port, rdns=True,
                        username=proxy_user, password=proxy_pass)
+        # ldap3 receive_timeout often never fires through PySocks. Without a
+        # socket timeout, a large member;range= read hangs the groups phase.
+        sock.settimeout(90)
         return sock
 
     def _open_socket(self, *args, **kwargs):

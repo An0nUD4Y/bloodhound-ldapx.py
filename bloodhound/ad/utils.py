@@ -350,6 +350,27 @@ class ADUtils(object):
         return resolved
 
     @staticmethod
+    def normalize_dn(dn):
+        """
+        Cache key for a Distinguished Name. Parses LDAP escaping so
+        CN=Sales\\, Retail and CN=Sales, Retail match after users are loaded
+        from JSON or from a live search.
+        """
+        if not dn:
+            return ''
+        if isinstance(dn, bytes):
+            dn = dn.decode('utf-8', 'replace')
+        dn = str(dn).strip()
+        if not dn:
+            return ''
+        try:
+            from ldap3.utils.dn import parse_dn
+            parts = parse_dn(dn)
+            return ','.join('%s=%s' % (attr.upper(), value.upper()) for attr, value, _ in parts)
+        except Exception:
+            return dn.upper()
+
+    @staticmethod
     def get_entry_property(entry, prop, default=None, raw=False):
         """
         Simple wrapper that gets an attribute from ldap3 dictionary,
