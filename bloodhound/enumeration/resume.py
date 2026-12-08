@@ -67,12 +67,54 @@ def slice_output_path(filename, prefix):
     return '%s.%s' % (filename, prefix)
 
 
+def _output_stem(path):
+    name = path
+    if name.endswith('.partial'):
+        name = name[:-len('.partial')]
+    if name.endswith('.json'):
+        name = name[:-len('.json')]
+    return name
+
+
+def _incomplete_dest(path):
+    """
+    Unique backup name for an unfinished or about-to-be-replaced output file.
+
+    corp_ts_groups.json.partial -> corp_ts_groups.incomplete.json
+    If that exists, corp_ts_groups.incomplete.1.json, .2.json, ...
+    """
+    stem = _output_stem(path)
+    candidate = stem + '.incomplete.json'
+    if not os.path.exists(candidate):
+        return candidate
+    number = 1
+    while True:
+        candidate = '%s.incomplete.%d.json' % (stem, number)
+        if not os.path.exists(candidate):
+            return candidate
+        number += 1
+
+
+def preserve_unfinished_output(path):
+    """
+    Rename a previous attempt instead of deleting it. No-op if the path is
+    missing. Never overwrites an existing .incomplete file.
+    """
+    if not path or not os.path.isfile(path):
+        return None
+    dest = _incomplete_dest(path)
+    try:
+        os.replace(path, dest)
+    except OSError as exc:
+        logging.warning('Could not keep unfinished output %s (%s)', path, exc)
+        return None
+    logging.info('Kept unfinished output as %s', dest)
+    return dest
+
+
 def remove_output(path):
     for name in (path, path + '.partial'):
-        try:
-            os.remove(name)
-        except OSError:
-            pass
+        preserve_unfinished_output(name)
 
 
 def concat_slice_files(filename, meta_type, paths, extra_rows=None):
@@ -163,7 +205,10 @@ def valid_phase_count(filename, meta_type):
 
 def clear_phase_outputs(filename):
     """
-    Remove a previous attempt at this phase, including an unfinished partial.
+    Move a previous attempt aside so --resume can collect the phase again
+    without deleting what was already written. .partial files and any JSON
+    that would have been overwritten become *.incomplete.json (then
+    *.incomplete.1.json, ...).
     """
     names = [filename, filename + '.partial']
     stem = _stem(filename)
@@ -177,10 +222,7 @@ def clear_phase_outputs(filename):
         names.append(partial)
         number += 1
     for name in names:
-        try:
-            os.remove(name)
-        except OSError:
-            pass
+        preserve_unfinished_output(name)
 
 
 _DN_CACHE_PHASES = (
