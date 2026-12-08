@@ -34,7 +34,10 @@ from bloodhound.ad.obfuscation import (
 from bloodhound.enumeration.computers import ComputerEnumerator
 from bloodhound.enumeration.memberships import MembershipEnumerator
 from bloodhound.enumeration.domains import DomainEnumerator
+from bloodhound.enumeration.adcs import ADCSEnumerator
 from bloodhound.enumeration.resume import CollectionResume
+
+__version__ = '1.9.2'
 
 
 class BloodHoundHelpFormatter(argparse.RawDescriptionHelpFormatter):
@@ -186,7 +189,7 @@ class BloodHound(object):
             logging.info('Skipping schema, checkpoint has %d types', len(resume.schema_map))
             self.pdc.restore_objecttype(resume.schema_map)
 
-        if 'group' in collect or 'objectprops' in collect or 'acl' in collect:
+        if 'group' in collect or 'objectprops' in collect or 'acl' in collect or 'certservices' in collect:
             # Fetch domains for later, computers if needed
             self.pdc.prefetch_info('objectprops' in collect, 'acl' in collect, cache_computers=cache_computers, skip_schema=skip_schema)
             # Initialize enumerator
@@ -213,6 +216,10 @@ class BloodHound(object):
             trusts_enum = DomainEnumerator(self.ad, self.pdc)
             trusts_enum.resume = resume
             trusts_enum.dump_domain(collect,timestamp=timestamp,fileNamePrefix=fileNamePrefix)
+        if 'certservices' in collect:
+            adcs_enum = ADCSEnumerator(self.ad, self.pdc)
+            adcs_enum.resume = resume
+            adcs_enum.enumerate_adcs(timestamp=timestamp, fileNamePrefix=fileNamePrefix, collect=collect)
         if do_computer_enum:
             # If we don't have a GC server, don't use it for deconflictation
             have_gc = len(self.ad.gcs()) > 0
@@ -229,12 +236,12 @@ def resolve_collection_methods(methods):
     """
     valid_methods = ['group', 'localadmin', 'session', 'trusts', 'default', 'all', 'loggedon',
                      'objectprops', 'experimental', 'acl', 'dcom', 'rdp', 'psremote', 'dconly',
-                     'container']
+                     'container', 'certservices']
     default_methods = ['group', 'localadmin', 'session', 'trusts']
     # Similar to SharpHound, All is not really all, it excludes loggedon
-    all_methods = ['group', 'localadmin', 'session', 'trusts', 'objectprops', 'acl', 'dcom', 'rdp', 'psremote', 'container']
+    all_methods = ['group', 'localadmin', 'session', 'trusts', 'objectprops', 'acl', 'dcom', 'rdp', 'psremote', 'container', 'certservices']
     # DC only, does not collect to computers
-    dconly_methods = ['group', 'trusts', 'objectprops', 'acl', 'container']
+    dconly_methods = ['group', 'trusts', 'objectprops', 'acl', 'container', 'certservices']
     if ',' in methods:
         method_list = [method.lower() for method in methods.split(',')]
         validated_methods = []
@@ -290,7 +297,7 @@ def main():
                         default='Default',
                         help='Which information to collect. Supported: Group, LocalAdmin, Session, '
                              'Trusts, Default (all previous), DCOnly (no computer connections), DCOM, RDP,'
-                             'PSRemote, LoggedOn, Container, ObjectProps, ACL, All (all except LoggedOn). '
+                             'PSRemote, LoggedOn, Container, ObjectProps, ACL, CertServices, All (all except LoggedOn). '
                              'You can specify more than one by separating them with a comma. (default: Default)')
     parser.add_argument('-d',
                         '--domain',
@@ -445,7 +452,8 @@ def main():
     coopts.add_argument('--partition-ldap',
                         action='store_true',
                         help='Split schema, users, groups, computers, GPOs, OUs and containers into 256 '
-                             'objectGUID slices. --ldap-interval applies when a slice starts and '
+                             'objectGUID slices. Certificate services searches are not sliced. '
+                             '--ldap-interval applies when a slice starts and '
                              '--ldap-page-interval applies between pages inside a slice. Finished slices '
                              'are skipped on --resume.')
     coopts.add_argument('-op',
@@ -461,7 +469,9 @@ def main():
                              'Reuses that run\'s timestamp and prefix, and skips phases whose JSON is already complete. '
                              'The phase that was still in progress is collected again. '
                              'The domain and collection methods must match the saved run. '
-                             'Every collection method resumes by finished phase. Host methods (LocalAdmin, Session, LoggedOn, DCOM, RDP, PSRemote, Experimental) resume as one host pass, not one computer at a time.')
+                             'Every collection method resumes by finished phase. CertServices resumes as five phases. '
+                             'An older DCOnly or All checkpoint is continued and CertServices is collected on that resume. '
+                             'Host methods (LocalAdmin, Session, LoggedOn, DCOM, RDP, PSRemote, Experimental) resume as one host pass, not one computer at a time.')
 
     obfopts = parser.add_argument_group(
         'obfuscation and targeting options',
@@ -529,6 +539,7 @@ def main():
                                                     datefmt='%Y-%m-%d %H:%M:%S'))
         logger.addHandler(file_handler)
 
+    logging.info('bloodhound-ce-ldapx %s', __version__)
     logging.info('BloodHound.py for BloodHound Community Edition')
     if args.log_file:
         logging.info('Writing detailed log to %s', os.path.abspath(args.log_file))

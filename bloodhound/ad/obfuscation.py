@@ -462,13 +462,21 @@ class LdapxObfuscator(object):
         # Reuse the first rewrite for later pages of the same search. OGDR/RD
         # are non-deterministic; AD paging cookies require an identical filter
         # and attribute list on every page.
-        attr_key = None
-        if attributes is not None and not skip_attrlist:
+        #
+        # The requested attribute names are always part of the key, including
+        # when skip_attrlist is set. member;range=1500-* and member;range=3000-*
+        # are different searches. Collapsing them onto one cached attribute
+        # list makes ldap3 repeat 1500-* forever and group collection hangs.
+        if attributes is None:
+            attr_key = None
+        elif isinstance(attributes, str):
+            attr_key = (attributes,)
+        else:
             try:
-                attr_key = tuple(attributes) if not isinstance(attributes, str) else (attributes,)
+                attr_key = tuple(attributes)
             except TypeError:
                 attr_key = (str(attributes),)
-        cache_key = (search_base, search_filter, search_scope, attr_key, skip_attrlist)
+        cache_key = (search_base, search_filter, search_scope, attr_key, bool(skip_attrlist))
         cached = self._transform_cache.get(cache_key)
         if cached is not None:
             return cached
@@ -540,22 +548,7 @@ def _should_skip_obfuscation(search_base, search_scope, search_filter=None, attr
         return True
     if _is_schema_or_dsa_read(search_base, search_scope, search_filter, attributes):
         return True
-    # member;range= follow-ups and single-object DN lookups must stay vanilla.
-    # COGDR/COX on those BASE searches is what hangs group collection on large
-    # groups (Corporate Users) and on every uncached member.
-    if _is_range_request(attributes):
-        logging.info('Fetching additional members of %s (LDAP range retrieval)', search_base)
-        return True
-    if _is_base_object_lookup(search_base, search_scope):
-        return True
     return False
-
-
-def _is_base_object_lookup(search_base, search_scope):
-    from ldap3 import BASE
-    if search_scope not in (BASE, 0, 'BASE', 'baseObject'):
-        return False
-    return bool(search_base)
 
 
 def _attr_names(attributes):
@@ -569,14 +562,19 @@ def _attr_names(attributes):
         return []
 
 
-def _is_range_request(attributes):
+def _range_names(attributes):
+    names = []
     try:
         for name in _attr_names(attributes):
             if name and ';range=' in str(name).lower():
-                return True
+                names.append(str(name))
     except TypeError:
-        return False
-    return False
+        return []
+    return names
+
+
+def _is_range_request(attributes):
+    return bool(_range_names(attributes))
 
 
 def _requests_member(attributes):
@@ -657,6 +655,9 @@ def install_ldapx_obfuscation(obfuscator):
         current = _OBFUSCATOR
         compiled = None
         dummy_filter = search_filter
+        range_names = _range_names(attributes)
+        if range_names:
+            logging.info('Fetching additional members of %s (%s)', search_base, ', '.join(range_names))
         if current is not None and not _should_skip_obfuscation(
                 search_base, search_scope, search_filter, attributes):
             skip_attrlist = _is_range_request(attributes) or _requests_member(attributes)

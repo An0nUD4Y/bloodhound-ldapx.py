@@ -359,11 +359,20 @@ class CollectionResume(object):
             saved_methods = sorted(data.get('collection') or [])
             if saved_domain != domain_name:
                 raise CollectionException('Resume checkpoint is for %s, not %s' % (saved_domain or 'an unknown domain', domain_name or 'an unknown domain'))
+            migrated_certservices = False
             if saved_methods != methods:
-                raise CollectionException(
-                    'Resume checkpoint collection is %s, not %s' % (
-                        ', '.join(saved_methods) or 'empty',
-                        ', '.join(methods) or 'empty'))
+                added = set(methods) - set(saved_methods)
+                removed = set(saved_methods) - set(methods)
+                if added == {'certservices'} and not removed:
+                    logging.info(
+                        'Resume checkpoint has no CertServices phase. Finished phases are kept and certificate services will be collected.')
+                    saved_methods = methods
+                    migrated_certservices = True
+                else:
+                    raise CollectionException(
+                        'Resume checkpoint collection is %s, not %s' % (
+                            ', '.join(saved_methods) or 'empty',
+                            ', '.join(methods) or 'empty'))
             if (data.get('prefix') or '') != stored_prefix:
                 raise CollectionException('Resume checkpoint prefix does not match --outputprefix')
             timestamp = data.get('timestamp')
@@ -374,6 +383,8 @@ class CollectionResume(object):
                 logging.info('Resuming collection from %s (output prefix %s)', path, stored_prefix)
             else:
                 logging.info('Resuming collection from %s', path)
+            if migrated_certservices:
+                state.save()
             return state
         timestamp = datetime.datetime.fromtimestamp(time.time()).strftime('%Y%m%d%H%M%S') + '_'
         state = cls(path, domain_name, methods, timestamp, stored_prefix, [], {})

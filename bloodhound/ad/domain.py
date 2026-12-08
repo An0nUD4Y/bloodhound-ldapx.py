@@ -817,7 +817,11 @@ class ADDC(ADComputer):
             self.ad.dncache[ADUtils.normalize_dn(ADUtils.get_entry_property(entry, 'distinguishedName', ''))] = cacheitem
             # This list is used to process computers later on
             self.ad.computers[ADUtils.get_entry_property(entry, 'distinguishedName', '')] = entry
-            self.ad.computersidcache.put(ADUtils.get_entry_property(entry, 'dNSHostname', '').lower(), entry['attributes']['objectSid'])
+            host = ADUtils.get_entry_property(entry, 'dNSHostname', '')
+            if isinstance(host, (list, tuple)):
+                host = host[0] if host else ''
+            if host:
+                self.ad.computersidcache.put(str(host).rstrip('.').lower(), entry['attributes']['objectSid'])
 
         logging.info('Found %u computers', entriesNum)
 

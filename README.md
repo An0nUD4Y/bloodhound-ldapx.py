@@ -13,8 +13,9 @@ Obfuscation, SOCKS5, waits, resume, and logging are described in Features below.
 - **SOCKS5.** `--socks` sends LDAP, LDAPS, GC, and Kerberos TCP/88 through one SOCKS5 proxy (`socks5://[user:pass@]host:port`). DNS SRV lookups stay local (or use `-ns`). With `--target`, DNS is skipped entirely.
 - **Two LDAP waits.** `--ldap-interval` spaces new searches and `member;range=` follow-ups. `--ldap-page-interval` spaces continuation pages of the same search. Each wait has its own jitter, and jitter only makes the gap longer.
 - **Host throttle.** `--throttle` spaces Session, LocalAdmin, LoggedOn, RDP, DCOM, PSRemote, and Experimental RPC calls. Its jitter can make one wait shorter or longer. Durations accept `ms`, `s`, `m`, and `h`.
-- **Large searches.** `--partition-ldap` splits schema, users, groups, computers, GPOs, OUs, and containers into 256 `objectGUID` slices.
-- **Resume.** `--resume` keeps finished JSON and continues at the next phase, or at the next unfinished slice when partitioning is on. Works with or without `--outputprefix`.
+- **Large searches.** `--partition-ldap` splits schema, users, groups, computers, GPOs, OUs, and containers into 256 `objectGUID` slices. Certificate services searches stay one search per object type.
+- **Resume.** `--resume` keeps finished JSON and continues at the next phase, or at the next unfinished slice when partitioning is on. Works with or without `--outputprefix`. Certificate services resume as five phases: templates, enterprise CAs, root CAs, AIA CAs, and NTAuth stores.
+- **Certificate services.** `-c CertServices`, and also `DCOnly` and `All`, collect certificate templates, enterprise CAs, root CAs, AIA CAs, and the NTAuth store from the configuration naming context. `Default` does not. `-c CertServices` on its own also writes users, groups, and computers. No host connection is made for the certificate data. CA registry values are left uncollected.
 - **Safe JSON.** Each output file is written to a partial file and renamed only after the `meta` footer is flushed.
 - **Progress.** The console prints one line when a phase starts, `Found N users` when it finishes, and `users: 14 LDAP searches` for that section. Page lines such as `Schema page 4, 300 objects` appear while an LDAP interval is set.
 
@@ -25,7 +26,7 @@ This repository is a BloodHound **CE** ingestor (`bloodhound-ce-ldapx`). It is n
 * Via pipx: `pipx install bloodhound-ce-ldapx`
 * From this tree: `pip install .`
 
-That adds `bloodhound-ce-ldapx` to your PATH. `python bloodhound.py` from the repo root also works. `pip install` pulls [ldapx-py](https://github.com/j0hnZ3RA/ldapx-py) (`ldapx>=0.5.0`) and `ldap3-ad-auth` from PyPI. There is no Go toolchain or bundled ldapx binary.
+That adds `bloodhound-ce-ldapx` to your PATH. `python bloodhound.py` from the repo root also works. `pip install` pulls [ldapx-py](https://github.com/j0hnZ3RA/ldapx-py) (`ldapx>=0.5.0`), `ldap3-ad-auth`, and `asn1crypto` from PyPI. There is no Go toolchain or bundled ldapx binary.
 
 ## Usage
 To use the ingestor, at a minimum you will need credentials of the domain you're logging in to. Credentials can be specified as username + password, NT hash or AES keys, or a Kerberos TGT in a ccache file.
@@ -40,12 +41,13 @@ If you want to restrict collection, specify the `--collectionmethod` parameter, 
 - *DCOM* - Performs Distributed COM Users collection
 - *Container* - Performs container collection (GPO/Organizational Units/Default containers)
 - *PSRemote* - Performs Remote Management (PS Remoting) Users collection
-- *DCOnly* - Runs all collection methods that can be queried from the DC only, no connection to member hosts/servers needed. This is equal to Group,Acl,Trusts,ObjectProps,Container
+- *DCOnly* - Runs all collection methods that can be queried from the DC only, no connection to member hosts/servers needed. This is equal to Group,Acl,Trusts,ObjectProps,Container,CertServices
 - *Session* - Performs session collection
 - *Acl* - Performs ACL collection
 - *Trusts* - Performs domain trust enumeration
 - *LoggedOn* - Performs privileged Session enumeration (requires local admin on the target)
 - *ObjectProps* - Performs Object Properties collection for properties such as LastLogon or PwdLastSet
+- *CertServices* - Enumerates certificate templates, enterprise CAs, root CAs, AIA CAs, and the NTAuth store. DC-only. Also writes users, groups, and computers. Included in DCOnly and All, not in Default.
 - *All* - Runs all methods above, except LoggedOn
 - *Experimental* - Connects to individual hosts to enumerate services and scheduled tasks that may have stored credentials
 
@@ -68,6 +70,14 @@ bloodhound-ce-ldapx -u USER -p PASS -d domain.local -dc dc01.domain.local \
 ```
 
 Use `-c All` for host collection at the same unpaced speed. `--socks` / `--target` / `--use-ldaps` can be added without changing the burst.
+
+**Certificate services.** `DCOnly` and `All` already include it. This run writes users, groups, and computers, then `certtemplates.json`, `enterprisecas.json`, `rootcas.json`, `aiacas.json`, and `ntauthstores.json`.
+
+```
+bloodhound-ce-ldapx -u USER -p PASS -d domain.local -dc dc01.domain.local \
+  -c CertServices --outputprefix corp --zip \
+  --obf-filter OGDR --obf-attrlist RD --obf-basedn OX
+```
 
 The next three are the same **most-OPSEC** shape: Kerberos, LDAPS, SOCKS to a DC IP, stronger collection-safe chains (`COGDR` / `CRD` / `COX`), 50% LDAP jitter (only lengthens the wait), and a file log instead of `-v`. `--throttle` is omitted on DCOnly; add the noted throttle for `-c All`. Test in a lab and change the waits for the domain.
 

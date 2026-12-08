@@ -477,6 +477,13 @@ class MembershipEnumerator(object):
             logging.debug('Invalid computer object without hostname: %s', samname)
             hostname = ''
         cobject = ADComputer(hostname=hostname, samname=samname, ad=self.addomain, addc=self.addc, objectsid=entry['attributes']['objectSid'])
+        cache_name = hostname[0] if isinstance(hostname, (list, tuple)) and hostname else hostname
+        host_key = str(cache_name).rstrip('.').lower() if cache_name else ''
+        sid = ADUtils.get_entry_property(entry, 'objectSid', '')
+        if isinstance(sid, (list, tuple)):
+            sid = sid[0] if sid else ''
+        if host_key and sid:
+            self.addomain.computersidcache.put(host_key, sid)
         cobject.primarygroup = MembershipEnumerator.get_primary_membership(entry)
         computer = cobject.get_bloodhound_data(entry, self.collect, skip_acl=True)
         if acl:
