@@ -60,6 +60,20 @@ _orig_cidict_contains = None
 _orig_open_socket = None
 _orig_address_info = None
 _orig_dns_socket_factory = None
+_orig_base_socket_mod = None
+
+
+class _SocksSocketModuleProxy(object):
+    """
+    Proxy for the stdlib socket module seen only by ldap3.strategy.base so
+    replacing .socket does not hijack socket.socket in concurrent threads.
+    """
+    def __init__(self, real_module, socket_factory):
+        self._real_module = real_module
+        self.socket = socket_factory
+
+    def __getattr__(self, name):
+        return getattr(self._real_module, name)
 
 
 def parse_ldapx_options(option_list):
@@ -123,11 +137,12 @@ def warn_dangerous_attrlist(chain):
 
 def _preescape_filter(filter_str):
     """
-    Turn raw non-ASCII / NUL characters into RFC 4515 hex escapes so ldapx
-    can parse them, without rewriting escapes that are already present.
+    Turn raw non-ASCII / NUL characters into RFC 4515 UTF-8 hex escapes so
+    ldapx can parse them, without rewriting escapes that are already present.
     """
     if not filter_str:
         return filter_str
+    hex_digits = '0123456789abcdefABCDEF'
     out = []
     i = 0
     length = len(filter_str)
@@ -135,17 +150,16 @@ def _preescape_filter(filter_str):
         ch = filter_str[i]
         if ch == '\\' and i + 2 < length:
             hexpart = filter_str[i + 1:i + 3]
-            try:
-                int(hexpart, 16)
-            except ValueError:
-                pass
-            else:
+            if hexpart[0] in hex_digits and hexpart[1] in hex_digits:
                 out.append(filter_str[i:i + 3])
                 i += 3
                 continue
         code = ord(ch)
-        if code == 0 or code > 127:
-            out.append('\\%02x' % (code & 0xff))
+        if code == 0:
+            out.append('\\00')
+        elif code > 127:
+            for byte in ch.encode('utf-8'):
+                out.append('\\%02x' % byte)
         else:
             out.append(ch)
         i += 1
@@ -156,29 +170,19 @@ def _assertion_bytes(value):
     """
     Encode an ldapx AST assertion value as LDAP assertion bytes.
 
-    ldapx stores decoded \\xx escapes as Latin-1 code points (U+0080-U+00FF).
-    Encoding those as Latin-1 preserves the original single byte. Remaining
-    ASCII \\xx sequences are expanded by ldap3's prepare_filter_for_sending.
+    ldapx already decodes RFC 4515 \\xx escapes into Latin-1 code points
+    (U+0080-U+00FF) while preserving literal backslashes and RFC 4514 DN
+    hex escapes. Returning the raw bytes directly avoids ldap3 2.9.x
+    double-unescaping literal \\xx sequences.
     """
-    from ldap3.protocol.convert import prepare_filter_for_sending
-
     if value is None:
         return b''
     if isinstance(value, bytes):
-        raw = value
-    else:
-        try:
-            raw = value.encode('latin-1')
-        except UnicodeEncodeError:
-            raw = value.encode('utf-8')
-    # ldapx already decoded RFC 4515 \\xx escapes to Latin-1 code points.
-    # If the value has those decoded bytes, do not run ldap3's expander:
-    # a literal backslash followed by two hex digits would be treated as
-    # another escape. ASCII remaining \\xx (hex-value middleware) still
-    # needs expansion.
-    if any(b == 0 or b > 127 for b in raw):
-        return bytes(raw)
-    return prepare_filter_for_sending(raw)
+        return bytes(value)
+    try:
+        return value.encode('latin-1')
+    except UnicodeEncodeError:
+        return value.encode('utf-8')
 
 
 def _attr_desc(name):
@@ -295,7 +299,7 @@ class LdapxObfuscator(object):
     """
 
     def __init__(self, filter_chain=None, basedn_chain=None, attrlist_chain=None,
-                 attrentries_chain=None, options=None):
+                 options=None):
         import ldapx
 
         self.filter_chain = filter_chain or ''
@@ -307,7 +311,6 @@ class LdapxObfuscator(object):
                 'AttrList code(s) %s ignored: BloodHound reads attributes by LDAP name, so OID rewriting breaks collection',
                 skipped)
         self.attrlist_chain = ''.join(c for c in raw_attrlist if c not in _SKIPPED_ATTRLIST)
-        self.attrentries_chain = attrentries_chain or ''
         self.options = options if options is not None else ldapx.Options()
         self._dn_metadata = {}
         self._config_nc = None
@@ -445,17 +448,6 @@ class LdapxObfuscator(object):
         result = ldapx.obfuscate_attrlist(attr_list, self.attrlist_chain, options=self.options)
         logging.debug('Obfuscated AttrList (%s): %s -> %s',
                       self.attrlist_chain, original, result)
-        return result
-
-    def obfuscate_attrentries(self, entries):
-        import ldapx
-
-        if not self.attrentries_chain or not entries:
-            return entries
-        original = dict(entries)
-        result = ldapx.obfuscate_attrentries(entries, self.attrentries_chain, options=self.options)
-        logging.debug('Obfuscated AttrEntries (%s): %s -> %s',
-                      self.attrentries_chain, list(original.keys()), list(result.keys()))
         return result
 
     def transform(self, search_base, search_filter, search_scope, attributes, skip_attrlist=False):
@@ -715,7 +707,7 @@ def enable_ldap_socks(proxy_url):
     dnspython and impacket keep using the stdlib socket.
     """
     global _SOCKS_INSTALLED, _SOCKS_STATE
-    global _orig_open_socket, _orig_address_info, _orig_dns_socket_factory
+    global _orig_open_socket, _orig_address_info, _orig_dns_socket_factory, _orig_base_socket_mod
 
     proxy_host, proxy_port, proxy_user, proxy_pass = parse_socks5_url(proxy_url)
     try:
@@ -736,6 +728,7 @@ def enable_ldap_socks(proxy_url):
     _orig_open_socket = base_mod.BaseStrategy._open_socket
     _orig_address_info = Server.address_info.fget
     _orig_dns_socket_factory = getattr(dns_query, 'socket_factory', None)
+    _orig_base_socket_mod = base_mod.socket
 
     def _socks_socket(*args, **kwargs):
         sock = socks.socksocket(*args, **kwargs)
@@ -746,13 +739,17 @@ def enable_ldap_socks(proxy_url):
         sock.settimeout(90)
         return sock
 
+    socks_socket_proxy = _SocksSocketModuleProxy(_orig_base_socket_mod, _socks_socket)
+    socks_lock = threading.Lock()
+
     def _open_socket(self, *args, **kwargs):
-        saved = base_mod.socket.socket
-        base_mod.socket.socket = _socks_socket
-        try:
-            return _orig_open_socket(self, *args, **kwargs)
-        finally:
-            base_mod.socket.socket = saved
+        with socks_lock:
+            saved = base_mod.socket
+            base_mod.socket = socks_socket_proxy
+            try:
+                return _orig_open_socket(self, *args, **kwargs)
+            finally:
+                base_mod.socket = saved
 
     def _address_info(self):
         info = _orig_address_info(self)
@@ -780,7 +777,7 @@ def enable_ldap_socks(proxy_url):
 def disable_ldap_socks():
     """Restore ldap3's original connect path and DNS socket factory."""
     global _SOCKS_INSTALLED, _SOCKS_STATE
-    global _orig_open_socket, _orig_address_info, _orig_dns_socket_factory
+    global _orig_open_socket, _orig_address_info, _orig_dns_socket_factory, _orig_base_socket_mod
     if not _SOCKS_INSTALLED:
         _SOCKS_STATE = None
         return
@@ -790,6 +787,8 @@ def disable_ldap_socks():
 
     if _orig_open_socket is not None:
         base_mod.BaseStrategy._open_socket = _orig_open_socket
+    if _orig_base_socket_mod is not None:
+        base_mod.socket = _orig_base_socket_mod
     if _orig_address_info is not None:
         Server.address_info = property(_orig_address_info)
     if _orig_dns_socket_factory is not None:
@@ -799,3 +798,4 @@ def disable_ldap_socks():
     _orig_open_socket = None
     _orig_address_info = None
     _orig_dns_socket_factory = None
+    _orig_base_socket_mod = None

@@ -112,21 +112,28 @@ def preserve_unfinished_output(path):
     return dest
 
 
+def _slice_part_paths(path):
+    """
+    A slice file plus any rotated _01, _02, ... parts that exist.
+    """
+    paths = [path]
+    number = 1
+    while True:
+        part = '%s_%02d' % (path, number)
+        if not os.path.isfile(part):
+            break
+        paths.append(part)
+        number += 1
+    return paths
+
+
 def remove_output(path):
-    for name in (path, path + '.partial'):
-        preserve_unfinished_output(name)
+    for name in _slice_part_paths(path):
+        for candidate in (name, name + '.partial'):
+            preserve_unfinished_output(candidate)
 
 
-def concat_slice_files(filename, meta_type, paths, extra_rows=None):
-    """
-    Join finished slice files and any extra objects into the phase JSON file.
-    """
-    rows = []
-    for path in paths:
-        with open(path, 'r', encoding='utf-8') as handle:
-            payload = json.load(handle)
-        rows.extend(payload.get('data') or [])
-    rows.extend(extra_rows or [])
+def _write_phase_part(target, meta_type, rows):
     payload = {
         'data': rows,
         'meta': {
@@ -136,7 +143,7 @@ def concat_slice_files(filename, meta_type, paths, extra_rows=None):
             'version': 6,
         },
     }
-    partial = filename + '.partial'
+    partial = target + '.partial'
     with open(partial, 'w', encoding='utf-8') as handle:
         json.dump(payload, handle)
         handle.flush()
@@ -144,7 +151,60 @@ def concat_slice_files(filename, meta_type, paths, extra_rows=None):
             os.fsync(handle.fileno())
         except OSError:
             pass
-    os.replace(partial, filename)
+    os.replace(partial, target)
+
+
+def concat_slice_files(filename, meta_type, paths, extra_rows=None, max_entries=40000):
+    """
+    Join finished slice files and any extra objects into the phase JSON file(s),
+    rotating at max_entries so large partitioned outputs match OutputWorker.
+    """
+    clear_phase_outputs(filename)
+    stem = _stem(filename)
+    chunk = []
+    filenumber = 0
+
+    def flush_chunk():
+        nonlocal chunk, filenumber
+        target = filename if filenumber == 0 else '%s_%02d.json' % (stem, filenumber)
+        _write_phase_part(target, meta_type, chunk)
+        filenumber += 1
+        chunk = []
+
+    def append_rows(new_rows):
+        for row in new_rows:
+            chunk.append(row)
+            if max_entries and len(chunk) >= max_entries:
+                flush_chunk()
+
+    for path in paths:
+        for part in _slice_part_paths(path):
+            with open(part, 'r', encoding='utf-8') as handle:
+                payload = json.load(handle)
+            append_rows(payload.get('data') or [])
+    append_rows(extra_rows or [])
+    if chunk or filenumber == 0:
+        flush_chunk()
+
+
+def delete_slice_files(paths):
+    """
+    Remove finished per-slice JSON files (and any rotated parts) after they
+    have been concatenated into the final phase output file(s).
+    """
+    removed = 0
+    for path in paths:
+        for part in _slice_part_paths(path):
+            for candidate in (part, part + '.partial'):
+                if os.path.isfile(candidate):
+                    try:
+                        os.remove(candidate)
+                        removed += 1
+                    except OSError as exc:
+                        logging.warning('Could not remove slice file %s (%s)', candidate, exc)
+    if removed:
+        logging.debug('Removed %d intermediate slice file(s)', removed)
+    return removed
 
 
 def _stem(filename):
@@ -234,38 +294,37 @@ _DN_CACHE_PHASES = (
     ('containers', 'containers.json', 'Container'),
 )
 
+META_TYPE_TO_OBJECT_TYPE = {
+    meta_type: object_type for meta_type, _, object_type in _DN_CACHE_PHASES
+}
 
-def hydrate_dn_cache(addomain, prefix, timestamp):
+
+def hydrate_caches_from_file(addomain, path, object_type):
     """
-    Fill the in-memory DN cache from BloodHound JSON already on disk.
-
-    --resume skips the users phase, but dncache is not in the checkpoint.
-    Without this, every group member is an LDAP lookup and collection appears
-    to hang on groups.
+    Load objects from a single BloodHound JSON file (or slice file plus its
+    rotated parts) into addomain's in-memory dncache, computersidcache,
+    samobjectcache, and spncache.
     """
     loaded = 0
-    for meta_type, basename, object_type in _DN_CACHE_PHASES:
-        filename = output_filename(prefix, timestamp, basename)
-        if valid_phase_count(filename, meta_type) is None:
+    for part in _slice_part_paths(path):
+        try:
+            with open(part, 'r', encoding='utf-8') as handle:
+                payload = json.load(handle)
+        except (OSError, ValueError):
             continue
-        for path in phase_part_paths(filename):
-            try:
-                with open(path, 'r', encoding='utf-8') as handle:
-                    payload = json.load(handle)
-            except (OSError, ValueError):
+        for row in payload.get('data') or []:
+            if not isinstance(row, dict):
                 continue
-            for row in payload.get('data') or []:
-                if not isinstance(row, dict):
-                    continue
-                props = row.get('Properties') or {}
-                dn = props.get('distinguishedname') or props.get('distinguishedName')
-                oid = row.get('ObjectIdentifier')
-                if not dn or not oid:
-                    continue
-                link = {
-                    'ObjectIdentifier': oid,
-                    'ObjectType': object_type,
-                }
+            props = row.get('Properties') or {}
+            oid = row.get('ObjectIdentifier')
+            if not oid:
+                continue
+            link = {
+                'ObjectIdentifier': oid,
+                'ObjectType': object_type,
+            }
+            dn = props.get('distinguishedname') or props.get('distinguishedName')
+            if dn:
                 key = ADUtils.normalize_dn(dn)
                 if key:
                     addomain.dncache[key] = link
@@ -273,6 +332,38 @@ def hydrate_dn_cache(addomain, prefix, timestamp):
                 raw = str(dn).upper()
                 if raw and raw != key:
                     addomain.dncache[raw] = link
+            if object_type == 'Computer':
+                cname = props.get('name')
+                if cname and str(oid).upper().startswith('S-1-'):
+                    addomain.computersidcache.put(str(cname).rstrip('.').lower(), oid)
+            if object_type in ('User', 'Computer'):
+                sam = props.get('samaccountname')
+                if sam:
+                    addomain.samobjectcache.put(str(sam).lower(), link)
+                spns = props.get('serviceprincipalnames') or []
+                if isinstance(spns, str):
+                    spns = [spns]
+                for spn in spns:
+                    if spn:
+                        addomain.spncache.put(str(spn).lower(), link)
+    return loaded
+
+
+def hydrate_dn_cache(addomain, prefix, timestamp):
+    """
+    Fill the in-memory DN, computer SID, SAM, and SPN caches from BloodHound
+    JSON already on disk.
+
+    --resume skips completed phases, but caches are not stored in the
+    checkpoint. Without this, resumed phases fall back to LDAP lookups.
+    """
+    loaded = 0
+    for meta_type, basename, object_type in _DN_CACHE_PHASES:
+        filename = output_filename(prefix, timestamp, basename)
+        if valid_phase_count(filename, meta_type) is None:
+            continue
+        for path in phase_part_paths(filename):
+            loaded += hydrate_caches_from_file(addomain, path, object_type)
     if loaded:
         logging.info('Loaded %d objects into the DN cache from previous output', loaded)
     return loaded

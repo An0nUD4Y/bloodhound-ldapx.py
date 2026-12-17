@@ -9,7 +9,7 @@ Obfuscation, SOCKS5, waits, resume, and logging are described in Features below.
 
 ## Features
 
-- **In-process ldapx-py obfuscation.** `--obf-filter`, `--obf-basedn`, `--obf-attrlist`, and `--obf-attrentries` rewrite each LDAP search in-process. No Go binary or local proxy. Works with standard DNS/`-dc` collection and with `--target`. `--use-ldaps` works alongside obfuscation (`--ldap-channel-binding` is deprecated; CBT is automatic on LDAPS). Recommended default: `--obf-filter OGDR --obf-attrlist RD --obf-basedn OX`. Every letter, what it does, and which codes to skip are in [LDAP obfuscation](#ldap-obfuscation-ldapx-py).
+- **In-process ldapx-py obfuscation.** `--obf-filter`, `--obf-basedn`, and `--obf-attrlist` rewrite each LDAP search in-process. No Go binary or local proxy. Works with standard DNS/`-dc` collection and with `--target`. `--use-ldaps` works alongside obfuscation (`--ldap-channel-binding` is deprecated; CBT is automatic on LDAPS). Recommended default: `--obf-filter OGDR --obf-attrlist RD --obf-basedn OX`. Every letter, what it does, and which codes to skip are in [LDAP obfuscation](#ldap-obfuscation-ldapx-py).
 - **SOCKS5.** `--socks` sends LDAP, LDAPS, GC, and Kerberos TCP/88 through one SOCKS5 proxy (`socks5://[user:pass@]host:port`). DNS SRV lookups stay local (or use `-ns`). With `--target`, DNS is skipped entirely.
 - **Two LDAP waits.** `--ldap-interval` spaces new searches and `member;range=` follow-ups. `--ldap-page-interval` spaces continuation pages of the same search. Each wait has its own jitter, and jitter only makes the gap longer.
 - **Host throttle.** `--throttle` spaces Session, LocalAdmin, LoggedOn, RDP, DCOM, PSRemote, and Experimental RPC calls. Its jitter can make one wait shorter or longer. Durations accept `ms`, `s`, `m`, and `h`.
@@ -210,7 +210,6 @@ What is rewritten:
 - **Filter** (`--obf-filter`) — the LDAP search filter (`(objectClass=user)`, boolean trees, SID/GUID clauses, …).
 - **BaseDN** (`--obf-basedn`) — the search base (`DC=domain,DC=local`, schema DN, …).
 - **AttrList** (`--obf-attrlist`) — the attribute names requested in the search.
-- **AttrEntries** (`--obf-attrentries`) — attribute *names on entries* (modify/add style). BloodHound is a read-only collector, so this is optional.
 
 What is **not** rewritten:
 - RootDSE reads (`search_base=""`, BASE scope).
@@ -219,7 +218,7 @@ What is **not** rewritten:
 
 The first rewrite of a given (base, filter, attributes) is cached and reused on later pages of that search. Active Directory binds the paging cookie to the filter, so `G`/`D`/`R` must not change between page 1 and page 2.
 
-`--obf-*` works with DNS discovery, `-dc`, and `--target`. Hidden aliases `--ldapx-filter` / `--ldapx-basedn` / `--ldapx-attrlist` / `--ldapx-attrentries` / `--ldapx-option` still work. `--ldapx-ldaps` was removed; use `--use-ldaps`.
+`--obf-*` works with DNS discovery, `-dc`, and `--target`. Hidden aliases `--ldapx-filter` / `--ldapx-basedn` / `--ldapx-attrlist` / `--ldapx-option` still work. `--ldapx-ldaps` was removed; use `--use-ldaps`.
 
 With `-v` or `--log-file`, each search logs the original and rewritten filter, BaseDN, and attribute list. The DC still returns the original objects.
 
@@ -307,15 +306,6 @@ BloodHound registers the domain object’s GUID/SID after the first domain read,
 | `e` | Empty the list | Avoid |
 
 `W` / `w` / `p` / `e` still run if you pass them, and they emit a warning. They can break JSON parsing.
-
-### AttrEntries codes (`--obf-attrentries`)
-BloodHound does not add or modify objects. If you still enable this:
-
-| Code | What it does | For BloodHound |
-| --- | --- | --- |
-| `C` | Random case on entry attribute names | Safe |
-| `R` | Reorder entry attributes | Safe |
-| `O` | OID names on entries | Skip — same named-lookup problem as AttrList `O` |
 
 ### Options (`--obf-option KEY=VALUE`)
 Repeat the flag for more than one option. Common knobs (ldapx defaults in parentheses):

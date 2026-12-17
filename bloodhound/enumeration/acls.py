@@ -41,6 +41,70 @@ EXTRIGHTS_GUID_MAPPING = {
     "WriteGPLink": string_to_bin("f30e3bbe-9ff0-11d1-b603-0000f80367c1")
 }
 
+def check_owner_rights_aces(sd, entrytype=None, objecttype_guid_map=None):
+    """
+    Return (does_any_ace_grant_owner_rights, does_any_inherited_ace_grant_owner_rights)
+    computed across ALL applicable ACCESS_ALLOWED ACEs in the raw DACL, including
+    non-abusable ones (e.g. READ_CONTROL on S-1-3-4), as required by BloodHound CE.
+    """
+    does_any = False
+    does_any_inherited = False
+    for ace_object in getattr(sd.dacl, 'aces', None) or []:
+        if ace_object.ace.AceType not in (0x00, 0x05):
+            continue
+        if ace_object.acedata is None:
+            continue
+        if ace_object.has_flag(ACE.INHERIT_ONLY_ACE):
+            continue
+        if ace_object.ace.AceType == 0x05:
+            if (ace_object.has_flag(ACE.INHERITED_ACE)
+                    and ace_object.acedata.has_flag(ACCESS_ALLOWED_OBJECT_ACE.ACE_INHERITED_OBJECT_TYPE_PRESENT)):
+                if entrytype and objecttype_guid_map:
+                    if not ace_applies(ace_object.acedata.get_inherited_object_type().lower(), entrytype, objecttype_guid_map):
+                        continue
+        if str(ace_object.acedata.sid) == 'S-1-3-4':
+            does_any = True
+            if ace_object.has_flag(ACE.INHERITED_ACE):
+                does_any_inherited = True
+    return does_any, does_any_inherited
+
+
+def parse_gmsa_acl(acl):
+    """
+    Parse msDS-GroupMSAMembership security descriptor and return ReadGMSAPassword
+    relations without mutating the user's IsACLProtected or misinterpreting
+    the descriptor Owner as a password reader.
+    """
+    if not acl:
+        return []
+    sd = SecurityDescriptor(BytesIO(acl))
+    relations = []
+    ignoresids = ["S-1-3-0", "S-1-5-18", "S-1-5-10"]
+    seen = set()
+    for ace_object in getattr(sd.dacl, 'aces', None) or []:
+        if ace_object.ace.AceType not in (0x00, 0x05):
+            continue
+        if ace_object.acedata is None:
+            continue
+        if ace_object.has_flag(ACE.INHERIT_ONLY_ACE):
+            continue
+        sid = str(ace_object.acedata.sid)
+        if sid in ignoresids:
+            continue
+        mask = ace_object.acedata.mask
+        if (mask.has_priv(ACCESS_MASK.GENERIC_ALL)
+                or mask.has_priv(ACCESS_MASK.SET_GENERIC_ALL)
+                or mask.has_priv(ACCESS_MASK.GENERIC_READ)
+                or mask.has_priv(ACCESS_MASK.SET_GENERIC_READ)
+                or mask.has_priv(ACCESS_MASK.ADS_RIGHT_DS_READ_PROP)):
+            is_inherited = ace_object.has_flag(ACE.INHERITED_ACE)
+            key = (sid, is_inherited)
+            if key not in seen:
+                seen.add(key)
+                relations.append(build_relation(sid, 'ReadGMSAPassword', inherited=is_inherited))
+    return relations
+
+
 def parse_binary_acl(entry, entrytype, acl, objecttype_guid_map):
     """
     Main ACL structure parse function.
@@ -55,18 +119,25 @@ def parse_binary_acl(entry, entrytype, acl, objecttype_guid_map):
     entry['IsACLProtected'] = sd.has_control(sd.PD)
     # BloodHound wants this twice for some reason
     entry['Properties']['isaclprotected'] = sd.has_control(sd.PD)
+    does_owner_rights, does_inherited_owner_rights = check_owner_rights_aces(
+        sd, entrytype=entrytype, objecttype_guid_map=objecttype_guid_map)
+    entry['Properties']['doesanyacegrantownerrights'] = does_owner_rights
+    entry['Properties']['doesanyinheritedacegrantownerrights'] = does_inherited_owner_rights
     relations = []
 
-    # Parse owner
-    osid = str(sd.owner_sid)
+    # Parse owner (only when Owner SID is actually present in the SD)
     ignoresids = ["S-1-3-0", "S-1-5-18", "S-1-5-10"]
-    # Ignore Creator Owner or Local System
-    if osid not in ignoresids:
-        relations.append(build_relation(osid, 'Owns', inherited=False))
-    for ace_object in sd.dacl.aces:
+    if sd.owner_sid:
+        osid = str(sd.owner_sid)
+        # Ignore Creator Owner or Local System
+        if osid not in ignoresids:
+            relations.append(build_relation(osid, 'Owns', inherited=False))
+    for ace_object in getattr(sd.dacl, 'aces', None) or []:
         if ace_object.ace.AceType != 0x05 and ace_object.ace.AceType != 0x00:
             # These are the only two aces we care about currently
             logging.debug('Don\'t care about acetype %d', ace_object.ace.AceType)
+            continue
+        if ace_object.acedata is None:
             continue
         # Check if sid is ignored
         sid = str(ace_object.acedata.sid)
@@ -80,8 +151,8 @@ def parse_binary_acl(entry, entrytype, acl, objecttype_guid_map):
         if ace_object.ace.AceType == 0x05:
             is_inherited = ace_object.has_flag(ACE.INHERITED_ACE)
             # ACCESS_ALLOWED_OBJECT_ACE
-            if not ace_object.has_flag(ACE.INHERITED_ACE) and ace_object.has_flag(ACE.INHERIT_ONLY_ACE):
-                # ACE is set on this object, but only inherited, so not applicable to us
+            if ace_object.has_flag(ACE.INHERIT_ONLY_ACE):
+                # ACE is only inherited by child objects, not applicable to this object
                 continue
 
             # Check if the ACE has restrictions on object type (inherited case)
@@ -92,35 +163,43 @@ def parse_binary_acl(entry, entrytype, acl, objecttype_guid_map):
                     continue
 
             mask = ace_object.acedata.mask
+            has_generic_all = mask.has_priv(ACCESS_MASK.GENERIC_ALL) or mask.has_priv(ACCESS_MASK.SET_GENERIC_ALL)
+            has_generic_write = mask.has_priv(ACCESS_MASK.GENERIC_WRITE) or mask.has_priv(ACCESS_MASK.SET_GENERIC_WRITE)
             # Now the magic, we have to check all the rights BloodHound cares about
 
             # Check generic access masks first
-            if mask.has_priv(ACCESS_MASK.GENERIC_ALL) or mask.has_priv(ACCESS_MASK.WRITE_DACL) \
-                or mask.has_priv(ACCESS_MASK.WRITE_OWNER) or mask.has_priv(ACCESS_MASK.GENERIC_WRITE):
-                # For all generic rights we should check if it applies to our object type
-                if ace_object.acedata.has_flag(ACCESS_ALLOWED_OBJECT_ACE.ACE_OBJECT_TYPE_PRESENT) \
-                    and not ace_applies(ace_object.acedata.get_object_type().lower(), entrytype, objecttype_guid_map):
-                    # If it does not apply, break out of the loop here in order to
-                    # avoid individual rights firing later on
-                    continue
+            has_obj_type = ace_object.acedata.has_flag(ACCESS_ALLOWED_OBJECT_ACE.ACE_OBJECT_TYPE_PRESENT)
+            obj_type_lower = ace_object.acedata.get_object_type().lower() if has_obj_type else None
+            is_laps_attr = (
+                entrytype == 'computer'
+                and has_obj_type
+                and entry['Properties'].get('haslaps')
+                and obj_type_lower in (
+                    objecttype_guid_map.get('ms-mcs-admpwd'),
+                    objecttype_guid_map.get('ms-laps-password'),
+                    objecttype_guid_map.get('ms-laps-encryptedpassword'),
+                )
+            )
+            if is_laps_attr and has_generic_all:
+                relations.append(build_relation(sid, 'ReadLAPSPassword', inherited=is_inherited))
+                continue
+
+            generic_applies = (not has_obj_type) or ace_applies(obj_type_lower, entrytype, objecttype_guid_map)
+            emitted_generic_write = False
+            if generic_applies and (
+                has_generic_all
+                or mask.has_priv(ACCESS_MASK.WRITE_DACL)
+                or mask.has_priv(ACCESS_MASK.WRITE_OWNER)
+                or has_generic_write
+            ):
                 # Check from high to low, ignore lower privs which may also match the bitmask,
                 # even though this shouldn't happen since we check for exact matches currently
-                if mask.has_priv(ACCESS_MASK.GENERIC_ALL):
-                    # Report this as LAPS rights if it's a computer object AND laps is enabled
-                    if entrytype == 'computer' and \
-                    ace_object.acedata.has_flag(ACCESS_ALLOWED_OBJECT_ACE.ACE_OBJECT_TYPE_PRESENT) and \
-                    entry['Properties']['haslaps']:
-                        if ace_object.acedata.get_object_type().lower() == objecttype_guid_map.get('ms-mcs-admpwd'):
-                            relations.append(build_relation(sid, 'ReadLAPSPassword', inherited=is_inherited))
-                    else:
-                        relations.append(build_relation(sid, 'GenericAll', inherited=is_inherited))
+                if has_generic_all:
+                    relations.append(build_relation(sid, 'GenericAll', inherited=is_inherited))
                     continue
-                if mask.has_priv(ACCESS_MASK.GENERIC_WRITE):
+                if has_generic_write:
                     relations.append(build_relation(sid, 'GenericWrite', inherited=is_inherited))
-                    # Don't skip this if it's the domain object, since BloodHound reports duplicate
-                    # rights as well, and this might influence some queries
-                    if entrytype != 'domain' and entrytype != 'computer':
-                        continue
+                    emitted_generic_write = True
 
                 # These are specific bitmasks so don't break the loop from here
                 if mask.has_priv(ACCESS_MASK.WRITE_DACL):
@@ -133,7 +212,7 @@ def parse_binary_acl(entry, entrytype, acl, objecttype_guid_map):
             writeprivs = ace_object.acedata.mask.has_priv(ACCESS_MASK.ADS_RIGHT_DS_WRITE_PROP)
             if writeprivs:
                 # GenericWrite
-                if entrytype in ['user', 'group', 'computer', 'gpo', 'organizational-unit'] and not ace_object.acedata.has_flag(ACCESS_ALLOWED_OBJECT_ACE.ACE_OBJECT_TYPE_PRESENT):
+                if not emitted_generic_write and entrytype in ['user', 'group', 'computer', 'gpo', 'organizational-unit', 'container'] and not has_obj_type:
                     relations.append(build_relation(sid, 'GenericWrite', inherited=is_inherited))
                 if entrytype == 'group' and can_write_property(ace_object, EXTRIGHTS_GUID_MAPPING['WriteMember']):
                     relations.append(build_relation(sid, 'AddMember', '', inherited=is_inherited))
@@ -148,27 +227,27 @@ def parse_binary_acl(entry, entrytype, acl, objecttype_guid_map):
 
                 # Since 4.0
                 # Key credential link property write rights
-                if entrytype in ['user', 'computer'] and ace_object.acedata.has_flag(ACCESS_ALLOWED_OBJECT_ACE.ACE_OBJECT_TYPE_PRESENT) \
-                and 'ms-ds-key-credential-link' in objecttype_guid_map and ace_object.acedata.get_object_type().lower() == objecttype_guid_map['ms-ds-key-credential-link']:
+                if entrytype in ['user', 'computer'] and has_obj_type \
+                and 'ms-ds-key-credential-link' in objecttype_guid_map and obj_type_lower == objecttype_guid_map['ms-ds-key-credential-link']:
                     relations.append(build_relation(sid, 'AddKeyCredentialLink', inherited=is_inherited))
 
                 # ServicePrincipalName property write rights (exclude generic rights)
-                if entrytype in ['user', 'computer'] and ace_object.acedata.has_flag(ACCESS_ALLOWED_OBJECT_ACE.ACE_OBJECT_TYPE_PRESENT) \
-                and ace_object.acedata.get_object_type().lower() == objecttype_guid_map['service-principal-name']:
+                if entrytype in ['user', 'computer'] and has_obj_type \
+                and 'service-principal-name' in objecttype_guid_map and obj_type_lower == objecttype_guid_map['service-principal-name']:
                     relations.append(build_relation(sid, 'WriteSPN', inherited=is_inherited))
 
-            elif ace_object.acedata.mask.has_priv(ACCESS_MASK.ADS_RIGHT_DS_SELF):
+            if ace_object.acedata.mask.has_priv(ACCESS_MASK.ADS_RIGHT_DS_SELF):
                 # Self add - since 4.0
-                if entrytype == 'group' and ace_object.acedata.data.ObjectType == EXTRIGHTS_GUID_MAPPING['WriteMember']:
+                if entrytype == 'group' and (not has_obj_type or ace_object.acedata.data.ObjectType == EXTRIGHTS_GUID_MAPPING['WriteMember']):
                     relations.append(build_relation(sid, 'AddSelf', '', inherited=is_inherited))
 
             # Property read privileges
             if ace_object.acedata.mask.has_priv(ACCESS_MASK.ADS_RIGHT_DS_READ_PROP) and \
                 ace_object.acedata.mask.has_priv(ACCESS_MASK.ADS_RIGHT_DS_CONTROL_ACCESS):
                 if entrytype == 'computer' and \
-                ace_object.acedata.has_flag(ACCESS_ALLOWED_OBJECT_ACE.ACE_OBJECT_TYPE_PRESENT) and \
-                entry['Properties']['haslaps']:
-                    if ace_object.acedata.get_object_type().lower() in (
+                has_obj_type and \
+                entry['Properties'].get('haslaps'):
+                    if obj_type_lower in (
                         objecttype_guid_map.get("ms-mcs-admpwd"),
                         objecttype_guid_map.get("ms-laps-password"),
                         objecttype_guid_map.get("ms-laps-encryptedpassword"),
@@ -197,18 +276,18 @@ def parse_binary_acl(entry, entrytype, acl, objecttype_guid_map):
             is_inherited = ace_object.has_flag(ACE.INHERITED_ACE)
             mask = ace_object.acedata.mask
             # ACCESS_ALLOWED_ACE
-            if not ace_object.has_flag(ACE.INHERITED_ACE) and ace_object.has_flag(ACE.INHERIT_ONLY_ACE):
-                # ACE is set on this object, but only inherited, so not applicable to us
+            if ace_object.has_flag(ACE.INHERIT_ONLY_ACE):
+                # ACE is only inherited by child objects, not applicable to this object
                 continue
             
-            if mask.has_priv(ACCESS_MASK.GENERIC_ALL):
+            if mask.has_priv(ACCESS_MASK.GENERIC_ALL) or mask.has_priv(ACCESS_MASK.SET_GENERIC_ALL):
                 # Generic all includes all other rights, so skip from here
                 relations.append(build_relation(sid, 'GenericAll', inherited=is_inherited))
                 continue
 
-            if mask.has_priv(ACCESS_MASK.ADS_RIGHT_DS_WRITE_PROP):
+            if mask.has_priv(ACCESS_MASK.ADS_RIGHT_DS_WRITE_PROP) or mask.has_priv(ACCESS_MASK.SET_GENERIC_WRITE):
                 # Genericwrite is only for properties, don't skip after
-                if entrytype in ['user', 'group', 'computer', 'gpo', 'organizational-unit']:
+                if entrytype in ['user', 'group', 'computer', 'gpo', 'organizational-unit', 'container']:
                     relations.append(build_relation(sid, 'GenericWrite', inherited=is_inherited))
 
             if mask.has_priv(ACCESS_MASK.WRITE_OWNER):
@@ -384,9 +463,7 @@ class SecurityDescriptor(object):
     OD = 15 # Owner Defaulted
 
     def has_control(self, control):
-        # Convert to bin representation and
-        # look up index. Slice off 0b
-        return bin(self.control)[2:][control] == '1'
+        return (int(self.control) & (1 << (15 - control))) != 0
 
     def __init__(self, fh):
         self.fh = fh
@@ -424,7 +501,11 @@ class LdapSid(object):
             self.ldap_sid = in_obj
 
     def __repr__(self):
-        return "S-{}-{}-{}".format(self.ldap_sid.Revision, bytearray(self.ldap_sid.IdentifierAuthority.Value)[5], "-".join(['{:d}'.format(v) for v in self.ldap_sid.SubAuthority]))
+        auth = int.from_bytes(bytes(self.ldap_sid.IdentifierAuthority.Value), 'big')
+        if self.ldap_sid.SubAuthority:
+            subs = "-".join(['{:d}'.format(v) for v in self.ldap_sid.SubAuthority])
+            return "S-{}-{}-{}".format(self.ldap_sid.Revision, auth, subs)
+        return "S-{}-{}".format(self.ldap_sid.Revision, auth)
 
 
 class ACL(object):
@@ -502,7 +583,7 @@ class ACCESS_MASK(object):
     # These constants are only used when WRITING
     # and are then translated into their actual rights
     SET_GENERIC_READ        = 0x80000000
-    SET_GENERIC_WRITE       = 0x04000000
+    SET_GENERIC_WRITE       = 0x40000000
     SET_GENERIC_EXECUTE     = 0x20000000
     SET_GENERIC_ALL         = 0x10000000
     # When reading, these constants are actually represented by

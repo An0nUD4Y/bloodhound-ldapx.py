@@ -98,7 +98,7 @@ class ADUtils(object):
         "S-1-5-32-577": ("RDS Management Servers", "GROUP"),
         "S-1-5-32-578": ("Hyper-V Administrators", "GROUP"),
         "S-1-5-32-579": ("Access Control Assistance Operators", "GROUP"),
-        "S-1-5-32-580": ("Access Control Assistance Operators", "GROUP"),
+        "S-1-5-32-580": ("Remote Management Users", "GROUP"),
         "S-1-5-32-582": ("Storage Replica Administrators", "GROUP")
     }
 
@@ -110,7 +110,25 @@ class ADUtils(object):
         4: "2008 R2",
         5: "2012",
         6: "2012 R2",
-        7: "2016"
+        7: "2016",
+        10: "2025"
+    }
+
+    OBJECT_TYPES = {
+        'user': 'User',
+        'computer': 'Computer',
+        'group': 'Group',
+        'gpo': 'GPO',
+        'ou': 'OU',
+        'container': 'Container',
+        'domain': 'Domain',
+        'base': 'Base',
+        'certtemplate': 'CertTemplate',
+        'enterpriseca': 'EnterpriseCA',
+        'rootca': 'RootCA',
+        'aiaca': 'AIACA',
+        'ntauthstore': 'NTAuthStore',
+        'issuancepolicy': 'IssuancePolicy',
     }
 
     xml_sid_rex = re.compile('<UserId>(S-[0-9\\-]+)</UserId>')
@@ -123,21 +141,32 @@ class ADUtils(object):
 
     @staticmethod
     def ldap2domain(ldap):
-        return re.sub(',DC=', '.', ldap[ldap.find('DC='):], flags=re.I)[3:]
+        if not ldap:
+            return ''
+        match = re.search(r'DC=', ldap, flags=re.I)
+        if not match:
+            return ''
+        return re.sub(r'\s*,\s*DC=', '.', ldap[match.start():], flags=re.I)[3:]
 
 
     @staticmethod
     def tcp_ping(host, port, timeout=1.0):
+        s = None
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s.settimeout(timeout)
             s.connect((host, port))
-            s.close()
             return True
         except KeyboardInterrupt:
             raise
         except:
             return False
+        finally:
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
 
     @staticmethod
     def ip2host(ip, resolver=resolver, use_tcp=False):
@@ -253,10 +282,18 @@ class ADUtils(object):
         if sidType == 9:
             return 'Computer'
         if sidType == 5:
-            return 'Wellknown'
-        # Can be a (by BloudHound) unsupported type
-        # must not be an empty string since this breaks our CSV files
-        return 'Unknown'
+            return 'Group'
+        # Unsupported or unknown type maps to Base in BloodHound CE
+        return 'Base'
+
+    @staticmethod
+    def normalize_object_type(obj_type):
+        """
+        Return the canonical BloodHound CE kind string for an AD object type.
+        Preserves uppercase acronyms such as OU and GPO instead of breaking
+        them with str.capitalize().
+        """
+        return ADUtils.OBJECT_TYPES.get((obj_type or '').lower(), 'Base')
 
     @staticmethod
     def is_dc(entry):
@@ -285,13 +322,13 @@ class ADUtils(object):
         if not ADUtils.get_entry_property(entry, 'sAMAccountName'):
             if 'ForeignSecurityPrincipals' in dn and not 'container' in ADUtils.get_entry_property(entry, 'objectClass', []):
                 resolved['principal'] = domain.upper()
-                resolved['type'] = 'foreignsecurityprincipal'
+                resolved['type'] = 'Base'
                 ename = ADUtils.get_entry_property(entry, 'name')
                 if ename:
                     # Fix wellknown entries
                     if ename in ADUtils.WELLKNOWN_SIDS:
                         name, sidtype = ADUtils.WELLKNOWN_SIDS[ename]
-                        resolved['type'] = sidtype.capitalize()
+                        resolved['type'] = ADUtils.normalize_object_type(sidtype)
                         resolved['principal'] = ('%s@%s' % (name, domain)).upper()
                         # Well-known have the domain prefix since 3.0
                         resolved['objectid'] = '%s-%s' % (domain.upper(), resolved['objectid'])
@@ -299,11 +336,14 @@ class ADUtils(object):
                         # Foreign security principal
                         resolved['objectid'] = ename
             elif ADUtils.get_entry_property(entry, 'objectGUID'):
-                resolved['objectid'] = ADUtils.get_entry_property(entry, 'objectGUID', '').upper()[1:-1]
+                guid = ADUtils.get_entry_property(entry, 'objectGUID', '')
+                resolved['objectid'] = guid.upper()[1:-1] if isinstance(guid, str) else ''
                 resolved['principal'] = ('%s@%s' % (ADUtils.get_entry_property(entry, 'name', ''), domain)).upper()
                 object_class = ADUtils.get_entry_property(entry, 'objectClass', [])
                 if 'organizationalUnit' in object_class:
                     resolved['type'] = 'OU'
+                elif 'groupPolicyContainer' in object_class:
+                    resolved['type'] = 'GPO'
                 elif 'container' in object_class:
                     resolved['type'] = 'Container'
                 else:
@@ -365,10 +405,124 @@ class ADUtils(object):
             return ''
         try:
             from ldap3.utils.dn import parse_dn
-            parts = parse_dn(dn)
+            parts = parse_dn(dn, escape=True, strip=True)
             return ','.join('%s=%s' % (attr.upper(), value.upper()) for attr, value, _ in parts)
         except Exception:
             return dn.upper()
+
+    @staticmethod
+    def resolve_delegation_target(addomain, host_spn):
+        """
+        Resolve a constrained-delegation SPN (msDS-AllowedToDelegateTo) to a
+        {'ObjectIdentifier', 'ObjectType'} dict without wildcard prefix scans.
+
+        Prefers in-memory caches populated during enumeration (zero extra LDAP
+        queries for local-domain targets) and falls back to exact indexed LDAP
+        lookups on cache miss, caching both positive and negative results.
+        """
+        if not host_spn or '/' not in host_spn:
+            logging.warning('Invalid delegation target: %s', host_spn)
+            return None
+        parts = host_spn.split('/')
+        host_part = parts[1]
+        target = host_part.split(':')[0].rstrip('.')
+        if not target:
+            logging.warning('Invalid delegation target: %s', host_spn)
+            return None
+
+        spn_key = host_spn.lower()
+        spn_no_port = ('%s/%s' % (parts[0], target)).lower()
+
+        # 1. Exact SPN cache hit (covers local users, gMSAs, CNAMEs, computers, and prior lookups)
+        try:
+            return addomain.spncache.get(spn_key)
+        except KeyError:
+            pass
+        if spn_no_port != spn_key:
+            try:
+                hit = addomain.spncache.get(spn_no_port)
+                if hit is not None:
+                    return hit
+            except KeyError:
+                pass
+
+        # 2. Local computer DNS hostname cache hit (avoids redundant GC resolve_sid)
+        try:
+            object_sid = addomain.computersidcache.get(target.lower())
+            if object_sid:
+                return {'ObjectIdentifier': object_sid, 'ObjectType': 'Computer'}
+        except KeyError:
+            pass
+
+        object_sam = target.split('.')[0].split('\\')[0]
+        target_domain = target.split('.', 1)[1].lower() if '.' in target else ''
+        local_domain = (addomain.domain or '').lower()
+
+        # 3. Local sAMAccountName cache hit when target is unqualified or in the current domain
+        if not target_domain or target_domain == local_domain:
+            for candidate in ((object_sam + '$').lower(), object_sam.lower()):
+                try:
+                    hit = addomain.samobjectcache.get(candidate)
+                    if hit:
+                        return hit
+                except KeyError:
+                    pass
+
+        # 4. Cache miss: exact indexed LDAP lookup (no wildcards)
+        resolver = getattr(addomain, 'objectresolver', None)
+        if resolver is None:
+            return None
+
+        have_gc = len(addomain.gcs()) > 0
+        use_gc = have_gc and (bool(target_domain and target_domain != local_domain) or (not target_domain and addomain.num_domains > 1))
+
+        def _pick_best(entries):
+            if not entries:
+                return None
+            if len(entries) == 1:
+                return entries[0]
+            if target_domain:
+                for item in entries:
+                    edn = ADUtils.get_entry_property(item, 'distinguishedName', '')
+                    if ADUtils.ldap2domain(edn).lower() == target_domain:
+                        return item
+            if local_domain:
+                for item in entries:
+                    edn = ADUtils.get_entry_property(item, 'distinguishedName', '')
+                    if ADUtils.ldap2domain(edn).lower() == local_domain:
+                        return item
+            return entries[0]
+
+        entry = None
+        entries = resolver.resolve_spn(host_spn, use_gc=use_gc)
+        if entries:
+            entry = _pick_best(entries)
+        if entry is None and spn_no_port != spn_key:
+            entries = resolver.resolve_spn('%s/%s' % (parts[0], target), use_gc=use_gc)
+            if entries:
+                entry = _pick_best(entries)
+        if entry is None:
+            entries = resolver.resolve_samname(object_sam + '$', use_gc=use_gc)
+            if entries:
+                entry = _pick_best(entries)
+        if entry is None:
+            entries = resolver.resolve_samname(object_sam, use_gc=use_gc)
+            if entries:
+                entry = _pick_best(entries)
+
+        if entry is not None:
+            resolved = ADUtils.resolve_ad_entry(entry)
+            if resolved.get('objectid'):
+                result = {
+                    'ObjectIdentifier': resolved['objectid'],
+                    'ObjectType': ADUtils.normalize_object_type(resolved['type']),
+                }
+                addomain.spncache.put(spn_key, result)
+                return result
+
+        # Negative cache so unresolvable SPNs are never re-queried
+        addomain.spncache.put(spn_key, None)
+        return None
 
     @staticmethod
     def get_entry_property(entry, prop, default=None, raw=False):
@@ -491,7 +645,7 @@ class AceResolver(object):
             # Is it a well-known sid?
             if ace['sid'] in ADUtils.WELLKNOWN_SIDS:
                 out['PrincipalSID'] = u'%s-%s' % (self.addomain.domain.upper(), ace['sid'])
-                out['PrincipalType'] = ADUtils.WELLKNOWN_SIDS[ace['sid']][1].capitalize()
+                out['PrincipalType'] = ADUtils.normalize_object_type(ADUtils.WELLKNOWN_SIDS[ace['sid']][1])
             else:
                 try:
                     linkitem = self.addomain.newsidcache.get(ace['sid'])
@@ -511,8 +665,8 @@ class AceResolver(object):
                     else:
                         entry = ADUtils.resolve_ad_entry(ldapentry)
                     linkitem = {
-                        "ObjectIdentifier": entry['objectid'],
-                        "ObjectType": entry['type'].capitalize()
+                        "ObjectIdentifier": entry['objectid'] or ace['sid'],
+                        "ObjectType": ADUtils.normalize_object_type(entry['type'])
                     }
                     # Entries are cached regardless of validity - unresolvable sids
                     # are not likely to be resolved the second time and this saves traffic
@@ -528,7 +682,7 @@ class AceResolver(object):
         # Is it a well-known sid?
         if sid in ADUtils.WELLKNOWN_SIDS:
             out['ObjectIdentifier'] = u'%s-%s' % (self.addomain.domain.upper(), sid)
-            out['ObjectType'] = ADUtils.WELLKNOWN_SIDS[sid][1].capitalize()
+            out['ObjectType'] = ADUtils.normalize_object_type(ADUtils.WELLKNOWN_SIDS[sid][1])
         else:
             try:
                 linkitem = self.addomain.newsidcache.get(sid)
@@ -548,8 +702,8 @@ class AceResolver(object):
                 else:
                     entry = ADUtils.resolve_ad_entry(ldapentry)
                 linkitem = {
-                    "ObjectIdentifier": entry['objectid'],
-                    "ObjectType": entry['type'].capitalize()
+                    "ObjectIdentifier": entry['objectid'] or sid,
+                    "ObjectType": ADUtils.normalize_object_type(entry['type'])
                 }
                 # Entries are cached regardless of validity - unresolvable sids
                 # are not likely to be resolved the second time and this saves traffic
@@ -744,6 +898,9 @@ class LdapQueryPacer(object):
                 self._pause(self.page_interval, self.page_jitter)
             else:
                 self._pause(self.interval, self.jitter)
+            # Mark before func runs so nested member;range= calls inside ldap3
+            # wait relative to this request rather than the previous top-level search.
+            self._last_finish = time.monotonic()
             try:
                 return func(*args, **kwargs)
             finally:
@@ -808,6 +965,7 @@ class HostCallPacer(object):
 _LDAP_PACER = None
 _HOST_PACER = None
 _LDAP_SEARCHES = 0
+_LDAP_SEARCH_LOCK = threading.Lock()
 _SEARCH_WRAPPED = False
 _BINARY_FILTER_PATCHED = False
 # Depth of filter_to_string on this thread. OctetString.__str__ consults it so
@@ -879,7 +1037,8 @@ def install_ldap_search_counter():
 
     def _counted_search(self, *args, **kwargs):
         global _LDAP_SEARCHES
-        _LDAP_SEARCHES += 1
+        with _LDAP_SEARCH_LOCK:
+            _LDAP_SEARCHES += 1
         pacer = _LDAP_PACER
         if pacer is None:
             return original(self, *args, **kwargs)

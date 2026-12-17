@@ -73,71 +73,67 @@ class ADComputer(object):
         # The SID within the domain
         self.objectsid = objectsid
         self.primarygroup = None
-        if addc:
+        if ad:
             self.aceresolver = AceResolver(ad, ad.objectresolver)
+        else:
+            self.aceresolver = None
+        if addc:
             # Which auth methods to try for this host
             self.auth_method = self.ad.auth.auth_method
         # Did connecting to this host fail before?
         self.permanentfailure = False
+        self.collected = {
+            'session': False,
+            'loggedon': False,
+            'registry_sessions': False,
+            'localadmin': False,
+            'rdp': False,
+            'dcom': False,
+            'psremote': False,
+        }
         # Process invalid hosts
         if not hostname:
-            self.hostname = '%s.%s' % (samname[:-1].upper(), self.ad.domain.upper())
+            short = samname[:-1] if samname and samname.endswith('$') else (samname or '')
+            self.hostname = '%s.%s' % (short.upper(), self.ad.domain.upper()) if self.ad else short.upper()
         else:
             self.hostname = hostname
         # Group RID to name mapping
         self.groupmapping = {}
 
     def get_bloodhound_data(self, entry, collect, skip_acl=False):
+        is_dc = ADUtils.is_dc(entry)
+        domain_sid = self.ad.domain_object.sid
         data = {
             'ObjectIdentifier': self.objectsid,
+            'DomainSID': domain_sid,
+            'IsDC': is_dc,
             'AllowedToAct': [],
             'PrimaryGroupSID': self.primarygroup,
             'ContainedBy': None,
             'DumpSMSAPassword': [],
             'Properties': {
                 'name': self.hostname.upper(),
-                'domainsid': self.ad.domain_object.sid,
+                'domainsid': domain_sid,
                 'domain': self.ad.domain.upper(),
                 'highvalue': False,
-                'distinguishedname': ADUtils.get_entry_property(entry, 'distinguishedName').upper()
+                'distinguishedname': ADUtils.get_entry_property(entry, 'distinguishedName', '').upper()
             },
-            # Old format - to be removed
-            # 'LocalAdmins': {
-            #     'Collected': 'localadmin' in collect and not self.permanentfailure,
-            #     'FailureReason': None,
-            #     'Results': self.admins,
-            # },
-            # 'PSRemoteUsers': {
-            #     'Collected': 'psremote' in collect and not self.permanentfailure,
-            #     'FailureReason': None,
-            #     'Results': self.psremote
-            # },
-            # 'RemoteDesktopUsers': {
-            #     'Collected': 'rdp' in collect and not self.permanentfailure,
-            #     'FailureReason': None,
-            #     'Results': self.rdp
-            # },
-            # 'DcomUsers': {
-            #     'Collected': 'dcom' in collect and not self.permanentfailure,
-            #     'FailureReason': None,
-            #     'Results': self.dcom
-            # },
-            # New groups format, filed in below
+            # New groups format, filled in below
             'LocalGroups': [],
             'UserRights': [],
             'AllowedToDelegate': [],
             'Sessions': {
-                'Collected': 'session' in collect and not self.permanentfailure,
+                'Collected': 'session' in collect and self.collected['session'],
                 'FailureReason': None,
                 'Results': self.sessions
             },
             'PrivilegedSessions': {
-                'Collected': 'loggedon' in collect and not self.permanentfailure,
+                'Collected': 'loggedon' in collect and self.collected['loggedon'],
                 'FailureReason': None,
                 'Results': self.loggedon
             },
             'RegistrySessions': {
-                'Collected': 'loggedon' in collect and not self.permanentfailure,
+                'Collected': 'loggedon' in collect and self.collected['registry_sessions'],
                 'FailureReason': None,
                 'Results': self.registry_sessions
             },
@@ -186,68 +182,40 @@ class ADComputer(object):
             props['operatingsystemversion'] = osversion
 
             props['sidhistory'] = [LDAP_SID(bsid).formatCanonical() for bsid in ADUtils.get_entry_property(entry, 'sIDHistory', [])]
+            if props['sidhistory'] and self.aceresolver is not None:
+                for historysid in props['sidhistory']:
+                    data['HasSIDHistory'].append(self.aceresolver.resolve_sid(historysid))
             delegatehosts = ADUtils.get_entry_property(entry, 'msDS-AllowedToDelegateTo', [])
-            delegatehosts_cache = []
+            if isinstance(delegatehosts, str):
+                delegatehosts = [delegatehosts]
+            seen_delegates = set()
             for host in delegatehosts:
-                try:
-                    target = host.split('/')[1].split(':')[0]
-                except IndexError:
-                    logging.warning('Invalid delegation target: %s', host)
-                    continue
-                try:
-                    object_sid = self.ad.computersidcache.get(target.lower())
-                    data['AllowedToDelegate'].append({
-                        'ObjectIdentifier': object_sid,
-                        'ObjectType': ADUtils.resolve_ad_entry(
-                            self.ad.objectresolver.resolve_sid(object_sid)
-                        )['type'],
-                    })
-                except KeyError:
-                    object_sam = target.upper().split(".")[0].split("\\")[0]
-                    if object_sam in delegatehosts_cache:
-                        continue
-                    delegatehosts_cache.append(object_sam)
-                    object_entry = self.ad.objectresolver.resolve_samname(object_sam)
-                    if not object_entry:
-                        object_entry = self.ad.objectresolver.resolve_samname(object_sam + '$')
-                    if not object_entry:
-                        object_entry = self.ad.objectresolver.resolve_samname(object_sam + '*', allow_filter=True)
-                    if object_entry:
-                        if len(object_entry) > 1:
-                            object_resolved = None
-                            for object_entry_instance in object_entry:
-                                sam = ADUtils.get_entry_property(object_entry_instance, 'sAMAccountName')
-                                if not sam:
-                                    continue
-                                if sam.lower() == object_sam.lower() or f"{sam}$".lower() == object_sam.lower():
-                                    # Best match
-                                    object_resolved = ADUtils.resolve_ad_entry(object_entry_instance)
-                                    break
-                            # No match? Then pick first one and hope for the best
-                            if not object_resolved:
-                                object_resolved = ADUtils.resolve_ad_entry(object_entry[0])
-                        else:
-                            object_resolved = ADUtils.resolve_ad_entry(object_entry[0])
-                        data['AllowedToDelegate'].append({
-                            'ObjectIdentifier': object_resolved['objectid'],
-                            'ObjectType': object_resolved['type'],
-                        })
+                resolved_delegate = ADUtils.resolve_delegation_target(self.ad, host)
+                if resolved_delegate and resolved_delegate['ObjectIdentifier'] not in seen_delegates:
+                    seen_delegates.add(resolved_delegate['ObjectIdentifier'])
+                    data['AllowedToDelegate'].append(resolved_delegate)
             if len(delegatehosts) > 0:
                 props['allowedtodelegate'] = delegatehosts
 
-            # Process resource-based constrained delegation
-            _, aces = parse_binary_acl(data,
-                                       'computer',
-                                       ADUtils.get_entry_property(entry,
-                                                                  'msDS-AllowedToActOnBehalfOfOtherIdentity',
-                                                                  raw=True),
-                                       self.addc.objecttype_guid_map)
-            outdata = self.aceresolver.resolve_aces(aces)
-            for delegated in outdata:
-                if delegated['RightName'] == 'Owner':
-                    continue
-                if delegated['RightName'] == 'GenericAll':
-                    data['AllowedToAct'].append({'ObjectIdentifier': delegated['PrincipalSID'], 'ObjectType': delegated['PrincipalType']})
+            # Process resource-based constrained delegation using an isolated
+            # scratch entry so its SD flags never overwrite computer IsACLProtected.
+            rbcd_sd = ADUtils.get_entry_property(entry,
+                                                 'msDS-AllowedToActOnBehalfOfOtherIdentity',
+                                                 raw=True)
+            if rbcd_sd and self.aceresolver is not None:
+                _, aces = parse_binary_acl({'Properties': {}},
+                                           'computer',
+                                           rbcd_sd,
+                                           self.addc.objecttype_guid_map)
+                outdata = self.aceresolver.resolve_aces(aces)
+                for delegated in outdata:
+                    if delegated['RightName'] == 'Owns':
+                        continue
+                    if delegated['RightName'] == 'GenericAll':
+                        data['AllowedToAct'].append({
+                            'ObjectIdentifier': delegated['PrincipalSID'],
+                            'ObjectType': delegated['PrincipalType'],
+                        })
 
         # new local groups logic
         lgroups = {
@@ -258,10 +226,10 @@ class ADComputer(object):
         }
         for collection, cdata in lgroups.items():
             rid, results = cdata
-            if not (collection in collect and not self.permanentfailure):
+            if not (collection in collect and self.collected[collection]):
                 # Skip groups we didn't collect
                 continue
-            if self.primarygroup.endswith('-516'):
+            if is_dc or (self.primarygroup and self.primarygroup.endswith('-516')):
                 # We ignore this on domain controllers for now
                 continue
             obj = {
@@ -471,26 +439,33 @@ class ADComputer(object):
             # 1 means more detail, including the domain
             resp = wkst.hNetrWkstaUserEnum(dce, 1)
             for record in resp['UserInfo']['WkstaUserInfo']['Level1']['Buffer']:
-                # Skip computer accounts
-                if record['wkui1_username'][-2] == '$':
+                uname = record['wkui1_username'][:-1]
+                # Skip empty or computer accounts
+                if not uname or uname.endswith('$'):
                     continue
                 # Skip sessions for local accounts
-                if record['wkui1_logon_domain'][:-1].upper() == self.samname[:-1].upper():
+                if self.samname and record['wkui1_logon_domain'][:-1].upper() == self.samname[:-1].upper():
                     continue
                 domain = record['wkui1_logon_domain'][:-1].upper()
                 domain_entry = self.ad.get_domain_by_name(domain)
                 if domain_entry is not None:
                     domain = ADUtils.ldap2domain(domain_entry['attributes']['distinguishedName'])
-                logging.debug('Found logged on user at %s: %s@%s' % (self.hostname, record['wkui1_username'][:-1], domain))
-                loggedonusers.add((record['wkui1_username'][:-1], domain))
+                logging.debug('Found logged on user at %s: %s@%s' % (self.hostname, uname, domain))
+                loggedonusers.add((uname, domain))
         except DCERPCException as e:
             if 'rpc_s_access_denied' in str(e):
                 logging.debug('Access denied while enumerating LoggedOn on %s, probably no admin privs', self.hostname)
             else:
                 logging.debug('Exception connecting to RPC: %s', e)
+            try:
+                dce.disconnect()
+            except Exception:
+                pass
+            return None
         except Exception as e:
             if 'connection reset' in str(e):
                 logging.debug('Connection was reset: %s', e)
+                return None
             else:
                 raise e
 
@@ -507,19 +482,23 @@ class ADComputer(object):
         dce = self.dce_rpc_connect(binding, srvs.MSRPC_UUID_SRVS)
 
         if dce is None:
-            return
+            return None
 
         try:
             resp = srvs.hNetrSessionEnum(dce, '\x00', NULL, 10)
         except DCERPCException as e:
             if 'rpc_s_access_denied' in str(e):
                 logging.debug('Access denied while enumerating Sessions on %s, likely a patched OS', self.hostname)
-                return []
+                try:
+                    dce.disconnect()
+                except Exception:
+                    pass
+                return None
             else:
                 raise
         except Exception as e:
             if str(e).find('Broken pipe') >= 0:
-                return
+                return None
             else:
                 raise
 
@@ -534,8 +513,8 @@ class ADComputer(object):
             # Skip empty IPs
             if ip == '':
                 continue
-            # Skip our connection
-            if userName == self.ad.auth.username:
+            # Skip our connection (case-insensitive)
+            if self.ad.auth.username and userName.lower() == self.ad.auth.username.lower():
                 continue
             # Skip empty usernames
             if len(userName) == 0:
@@ -579,7 +558,7 @@ class ADComputer(object):
         # If the two binding attempts failed, silently return.
         if dce is None:
             logging.debug('Failed opening remote registry after 2 attempts')
-            return
+            return None
 
         registry_sessions = []
 
@@ -589,38 +568,53 @@ class ADComputer(object):
         except DCERPCException as e:
             if 'rpc_s_access_denied' in str(e):
                 logging.debug('Access denied while enumerating Registry Sessions on %s', self.hostname)
-                return []
             else:
                 logging.debug('Exception connecting to RPC: %s', e)
+            try:
+                dce.disconnect()
+            except Exception:
+                pass
+            return None
         except Exception as e:
+            try:
+                dce.disconnect()
+            except Exception:
+                pass
             if str(e).find('Broken pipe') >= 0:
-                return
+                return None
             else:
                 raise
 
         # Once we have a handle on the remote HKU hive, we can call 'BaseRegEnumKey' in a loop in
         # order to enumerate the subkeys which names are the SIDs of the logged in users.
         key_handle = resp['phKey']
-        index = 1
+        index = 0
         sid_filter = "^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$"
-        while True:
+        try:
+            while True:
+                try:
+                    resp = rrp.hBaseRegEnumKey(dce, key_handle, index)
+                    sid = resp['lpNameOut'].rstrip('\0')
+                    if re.match(sid_filter, sid):
+                        logging.info('User with SID %s is logged in on %s' % (sid, self.hostname))
+                        # Ignore local accounts (best effort, self.sid is only
+                        # populated if we enumerated a group before)
+                        if self.sid and sid.startswith(self.sid):
+                            index += 1
+                            continue
+                        registry_sessions.append({'user': sid})
+                    index += 1
+                except:
+                    break
+        finally:
             try:
-                resp = rrp.hBaseRegEnumKey(dce, key_handle, index)
-                sid = resp['lpNameOut'].rstrip('\0')
-                if re.match(sid_filter, sid):
-                    logging.info('User with SID %s is logged in on %s' % (sid, self.hostname))
-                    # Ignore local accounts (best effort, self.sid is only
-                    # populated if we enumerated a group before)
-                    if self.sid and sid.startswith(self.sid):
-                        index += 1
-                        continue
-                    registry_sessions.append({'user': sid})
-                index += 1
-            except:
-                break
-
-        rrp.hBaseRegCloseKey(dce, key_handle)
-        dce.disconnect()
+                rrp.hBaseRegCloseKey(dce, key_handle)
+            except Exception:
+                pass
+            try:
+                dce.disconnect()
+            except Exception:
+                pass
 
         return registry_sessions
 
@@ -676,7 +670,17 @@ class ADComputer(object):
                     serviceHandle = ans['lpServiceHandle']
                     svcresp = scmr.hRQueryServiceConfigW(dce, serviceHandle)
                     svc_user = svcresp['lpServiceConfig']['lpServiceStartName'][:-1]
+                    if not svc_user:
+                        continue
+                    is_domain_svc = False
                     if '@' in svc_user:
+                        is_domain_svc = True
+                    elif '\\' in svc_user:
+                        svc_prefix = svc_user.split('\\', 1)[0].upper()
+                        local_machine = self.samname[:-1].upper() if self.samname and self.samname.endswith('$') else (self.samname or '').upper()
+                        if svc_prefix not in ('', '.', 'NT AUTHORITY', 'NT SERVICE', 'BUILTIN', local_machine):
+                            is_domain_svc = True
+                    if is_domain_svc:
                         logging.info("Found user service: %s running as %s on %s",
                                      resp[i]['lpServiceName'][:-1],
                                      svc_user,
@@ -822,6 +826,13 @@ class ADComputer(object):
 
                     logging.debug('Found %d SID: %s', group_rid, sid_string)
                     if not sid_string.startswith(self.sid):
+                        if sid_string in ADUtils.WELLKNOWN_SIDS:
+                            _, wk_type = ADUtils.WELLKNOWN_SIDS[sid_string]
+                            resultlist.append({
+                                'ObjectIdentifier': '%s-%s' % (self.ad.domain.upper(), sid_string),
+                                'ObjectType': ADUtils.normalize_object_type(wk_type),
+                            })
+                            continue
                         # If the sid is known, we can add the admin value directly
                         try:
                             siddata = self.ad.sidcache.get(sid_string)
@@ -830,7 +841,7 @@ class ADComputer(object):
                             else:
                                 logging.debug('Sid is cached: %s', siddata['principal'])
                                 resultlist.append({'ObjectIdentifier': sid_string,
-                                                   'ObjectType': siddata['type'].capitalize()})
+                                                   'ObjectType': ADUtils.normalize_object_type(siddata['type'])})
                         except KeyError:
                             # Append it to the list of unresolved SIDs
                             unresolved.append(sid_string)
@@ -839,11 +850,17 @@ class ADComputer(object):
         except DCERPCException as e:
             if 'rpc_s_access_denied' in str(e):
                 logging.debug('Access denied while enumerating groups on %s, likely a patched OS', self.hostname)
+                try:
+                    dce.disconnect()
+                except Exception:
+                    pass
+                return None
             else:
                 raise
         except Exception as e:
             if 'connection reset' in str(e):
                 logging.debug('Connection was reset: %s', e)
+                return None
             else:
                 raise e
 
@@ -880,6 +897,13 @@ class ADComputer(object):
         # Therefor we use more SAMR calls at the start, but after a while most SIDs will be reliable
         # in our cache and this function doesn't even need to get called anymore.
         for sid_string in sids:
+            if sid_string in ADUtils.WELLKNOWN_SIDS:
+                _, wk_type = ADUtils.WELLKNOWN_SIDS[sid_string]
+                resultlist.append({
+                    'ObjectIdentifier': '%s-%s' % (self.ad.domain.upper(), sid_string),
+                    'ObjectType': ADUtils.normalize_object_type(wk_type),
+                })
+                continue
             try:
                 resp = lsat.hLsarLookupSids(dce, policyHandle, [sid_string], lsat.LSAP_LOOKUP_LEVEL.enumItems.LsapLookupWksta)
             except DCERPCException as e:
@@ -901,17 +925,20 @@ class ADComputer(object):
                 domains.append(entry['Name'])
 
             for entry in resp['TranslatedNames']['Names']:
-                domain = domains[entry['DomainIndex']]
-                domain_entry = self.ad.get_domain_by_name(domain)
-                if domain_entry is not None:
-                    domain = ADUtils.ldap2domain(domain_entry['attributes']['distinguishedName'])
-                # TODO: what if it isn't? Should we fall back to LDAP?
+                domain_index = entry['DomainIndex']
+                if isinstance(domain_index, int) and 0 <= domain_index < len(domains):
+                    domain = domains[domain_index]
+                    domain_entry = self.ad.get_domain_by_name(domain)
+                    if domain_entry is not None:
+                        domain = ADUtils.ldap2domain(domain_entry['attributes']['distinguishedName'])
+                else:
+                    domain = self.ad.domain.upper() if self.ad and self.ad.domain else ''
 
                 if entry['Name'] != '':
                     resolved_entry = ADUtils.resolve_sid_entry(entry, domain)
                     logging.debug('Resolved SID to name: %s', resolved_entry['principal'])
                     resultlist.append({'ObjectIdentifier': sid_string,
-                                       'ObjectType': resolved_entry['type'].capitalize()})
+                                       'ObjectType': ADUtils.normalize_object_type(resolved_entry['type'])})
                     # Add it to our cache
                     self.ad.sidcache.put(sid_string, resolved_entry)
                 else:

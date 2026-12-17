@@ -23,17 +23,19 @@
 ####################
 
 import logging
+import os
 import queue
 import threading
 import calendar
 from bloodhound.ad.utils import ADUtils, AceResolver, CollectionException, ldap_search_count
 from bloodhound.ad.computer import ADComputer
 from bloodhound.ad.structures import LDAP_SID
-from bloodhound.enumeration.acls import AclEnumerator, parse_binary_acl
+from bloodhound.enumeration.acls import AclEnumerator, parse_binary_acl, parse_gmsa_acl
 from bloodhound.enumeration.outputworker import OutputWorker
 from bloodhound.enumeration.resume import (
-    GUID_SLICES, concat_slice_files, finish_phase, hydrate_dn_cache, output_filename, prepare_phase,
-    remove_output, slice_output_path,
+    GUID_SLICES, META_TYPE_TO_OBJECT_TYPE, concat_slice_files, delete_slice_files,
+    finish_phase, hydrate_caches_from_file, hydrate_dn_cache, output_filename,
+    prepare_phase, remove_output, slice_output_path,
 )
 
 class MembershipEnumerator(object):
@@ -57,6 +59,8 @@ class MembershipEnumerator(object):
         self.resume = None
         self._writer_thread = None
         self._search_mark = None
+        self._acl_pool_open = False
+        self._pending_acl = []
 
     def _start_writer(self, worker, args):
         status = []
@@ -81,14 +85,46 @@ class MembershipEnumerator(object):
         if self._search_mark is not None:
             logging.info('%s: %d LDAP searches', phase, ldap_search_count() - self._search_mark)
 
+    def _open_acl_pool(self):
+        if not self._acl_pool_open:
+            self.aclenumerator.init_pool()
+            self._acl_pool_open = True
+
     def _close_acl_pool(self):
-        if getattr(self, '_acl_pool_open', False):
+        if self._acl_pool_open:
             self.aclenumerator.pool.close()
             self.aclenumerator.pool.join()
             self._acl_pool_open = False
+            self._pending_acl = []
+
+    def _wait_pending_acl(self):
+        pending = self._pending_acl
+        self._pending_acl = []
+        for async_res in pending:
+            async_res.wait()
+
+    def _handle_acl_error(self, obj, exc):
+        name = (obj.get('Properties') or {}).get('name') or obj.get('ObjectIdentifier') or 'unknown'
+        logging.warning('Failed to parse ACL for %s: %s', name, exc)
+        self._emit(obj)
+
+    def _submit_acl(self, obj, objtype, raw_sd):
+        if self.disable_pooling:
+            try:
+                self.process_acldata(parse_binary_acl(obj, objtype, raw_sd, self.addc.objecttype_guid_map))
+            except Exception as exc:
+                self._handle_acl_error(obj, exc)
+            return
+        async_res = self.aclenumerator.pool.apply_async(
+            parse_binary_acl,
+            args=(obj, objtype, raw_sd, self.addc.objecttype_guid_map),
+            callback=self.process_acldata,
+            error_callback=lambda exc, item=obj: self._handle_acl_error(item, exc),
+        )
+        self._pending_acl.append(async_res)
 
     def _end_writer(self):
-        self._close_acl_pool()
+        self._wait_pending_acl()
         self.result_q.put(None)
         self.result_q.join()
         if self._writer_thread is not None:
@@ -108,32 +144,44 @@ class MembershipEnumerator(object):
         if not getattr(self.addc, 'partition_ldap', False):
             self.result_q = queue.Queue()
             status = self._start_writer(OutputWorker.membership_write_worker, (self.result_q, meta_type, filename))
-            fill(fetch(None))
-            if extras:
-                extras()
-            self._close_acl_pool()
-            self.result_q.put(None)
+            try:
+                fill(fetch(None))
+                if extras:
+                    extras()
+            finally:
+                self._close_acl_pool()
+                self.result_q.put(None)
             self._finish_writer(phase, status)
             return
 
+        acl = 'acl' in self.collect
+        if acl and not self.disable_pooling:
+            self._open_acl_pool()
         slice_files = []
-        for prefix in GUID_SLICES:
-            path = slice_output_path(filename, prefix)
-            if self.resume is not None and self.resume.slice_done(phase, prefix) and os.path.isfile(path):
-                logging.info('Skipping %s slice %s', phase, prefix)
+        slice_obj_type = META_TYPE_TO_OBJECT_TYPE.get(meta_type)
+        try:
+            for prefix in GUID_SLICES:
+                path = slice_output_path(filename, prefix)
+                if self.resume is not None and self.resume.slice_done(phase, prefix) and os.path.isfile(path):
+                    logging.info('Skipping %s slice %s', phase, prefix)
+                    if slice_obj_type:
+                        hydrate_caches_from_file(self.addomain, path, slice_obj_type)
+                    slice_files.append(path)
+                    continue
+                remove_output(path)
+                logging.info('Collecting %s slice %s', phase, prefix)
+                self.result_q = queue.Queue()
+                self._pending_acl = []
+                status = self._start_writer(OutputWorker.membership_write_worker, (self.result_q, meta_type, path))
+                fill(fetch(prefix))
+                self._end_writer()
+                if not status or not status[0]:
+                    raise CollectionException('Could not write %s slice %s' % (phase, prefix))
+                if self.resume is not None:
+                    self.resume.mark_slice(phase, prefix)
                 slice_files.append(path)
-                continue
-            remove_output(path)
-            logging.info('Collecting %s slice %s', phase, prefix)
-            self.result_q = queue.Queue()
-            status = self._start_writer(OutputWorker.membership_write_worker, (self.result_q, meta_type, path))
-            fill(fetch(prefix))
-            self._end_writer()
-            if not status or not status[0]:
-                raise CollectionException('Could not write %s slice %s' % (phase, prefix))
-            if self.resume is not None:
-                self.resume.mark_slice(phase, prefix)
-            slice_files.append(path)
+        finally:
+            self._close_acl_pool()
         extra_rows = []
         if extras:
             self._captured = []
@@ -144,6 +192,7 @@ class MembershipEnumerator(object):
         concat_slice_files(filename, meta_type, slice_files, extra_rows)
         if self.resume is not None:
             self.resume.mark(phase)
+        delete_slice_files(slice_files)
         if self._search_mark is not None:
             logging.info('%s: %d LDAP searches', phase, ldap_search_count() - self._search_mark)
 
@@ -180,15 +229,15 @@ class MembershipEnumerator(object):
         # Is user enabled? Checked by seeing if the UAC flag 2 (ACCOUNT_DISABLED) is not set
         props['enabled'] = ADUtils.get_entry_property(entry, 'userAccountControl', default=0) & 2 == 0
         props['lastlogon'] = ADUtils.win_timestamp_to_unix(
-            ADUtils.get_entry_property(entry, 'lastLogon', default=-1, raw=True)
+            ADUtils.get_entry_property(entry, 'lastLogon', default=0, raw=True)
         )
         props['lastlogontimestamp'] = ADUtils.win_timestamp_to_unix(
-            ADUtils.get_entry_property(entry, 'lastlogontimestamp', default=-1, raw=True)
+            ADUtils.get_entry_property(entry, 'lastlogontimestamp', default=0, raw=True)
         )
         if props['lastlogontimestamp'] == 0:
             props['lastlogontimestamp'] = -1
         props['pwdlastset'] = ADUtils.win_timestamp_to_unix(
-            ADUtils.get_entry_property(entry, 'pwdLastSet', default=-1, raw=True)
+            ADUtils.get_entry_property(entry, 'pwdLastSet', default=0, raw=True)
         )
         props['dontreqpreauth'] = ADUtils.get_entry_property(entry, 'userAccountControl', default=0) & 0x00400000 == 0x00400000
         props['pwdneverexpires'] = ADUtils.get_entry_property(entry, 'userAccountControl', default=0) & 0x00010000 == 0x00010000
@@ -221,8 +270,7 @@ class MembershipEnumerator(object):
 
     def _fill_users(self, entries, with_properties, acl):
         if acl and not self.disable_pooling:
-            self.aclenumerator.init_pool()
-            self._acl_pool_open = True
+            self._open_acl_pool()
         for entry in entries:
             self._process_user(entry, with_properties, acl)
 
@@ -240,7 +288,7 @@ class MembershipEnumerator(object):
                 "domain": self.addomain.domain.upper(),
                 "domainsid": self.addomain.domain_object.sid,
                 "highvalue": False,
-                "distinguishedname": ADUtils.get_entry_property(entry, 'distinguishedName').upper(),
+                "distinguishedname": ADUtils.get_entry_property(entry, 'distinguishedName', '').upper(),
                 "unconstraineddelegation": ADUtils.get_entry_property(entry, 'userAccountControl', default=0) & 0x00080000 == 0x00080000,
                 "trustedtoauth": ADUtils.get_entry_property(entry, 'userAccountControl', default=0) & 0x01000000 == 0x01000000,
                 "passwordnotreqd": ADUtils.get_entry_property(entry, 'userAccountControl', default=0) & 0x00000020 == 0x00000020
@@ -253,33 +301,15 @@ class MembershipEnumerator(object):
         if with_properties:
             MembershipEnumerator.add_user_properties(user, entry)
             if 'allowedtodelegate' in user['Properties']:
-                delegatehosts_cache = []
-                for host in user['Properties']['allowedtodelegate']:
-                    try:
-                        target = host.split('/')[1]
-                    except IndexError:
-                        logging.warning('Invalid delegation target: %s', host)
-                        continue
-                    try:
-                        object_sid = self.addomain.computersidcache.get(target.lower())
-                        user['AllowedToDelegate'].append({
-                            'ObjectIdentifier': object_sid,
-                            'ObjectType': ADUtils.resolve_ad_entry(
-                                self.addomain.objectresolver.resolve_sid(object_sid)
-                            )['type'],
-                        })
-                    except KeyError:
-                        object_sam = target.upper().split(".")[0].split("\\")[0]
-                        if object_sam in delegatehosts_cache:
-                            continue
-                        delegatehosts_cache.append(object_sam)
-                        object_entry = self.addomain.objectresolver.resolve_samname(object_sam + '*', allow_filter=True)
-                        if object_entry:
-                            object_resolved = ADUtils.resolve_ad_entry(object_entry[0])
-                            user['AllowedToDelegate'].append({
-                                'ObjectIdentifier': object_resolved['objectid'],
-                                'ObjectType': object_resolved['type'],
-                            })
+                delegatehosts = user['Properties']['allowedtodelegate']
+                if isinstance(delegatehosts, str):
+                    delegatehosts = [delegatehosts]
+                seen_delegates = set()
+                for host in delegatehosts:
+                    resolved_delegate = ADUtils.resolve_delegation_target(self.addomain, host)
+                    if resolved_delegate and resolved_delegate['ObjectIdentifier'] not in seen_delegates:
+                        seen_delegates.add(resolved_delegate['ObjectIdentifier'])
+                        user['AllowedToDelegate'].append(resolved_delegate)
             if len(user['Properties']['sidhistory']) > 0:
                 for historysid in user['Properties']['sidhistory']:
                     user['HasSIDHistory'].append(self.aceresolver.resolve_sid(historysid))
@@ -287,14 +317,21 @@ class MembershipEnumerator(object):
             self.parse_gmsa(user, entry)
         linkentry = {
             "ObjectIdentifier": resolved_entry['objectid'],
-            "ObjectType": resolved_entry['type'].capitalize()
+            "ObjectType": ADUtils.normalize_object_type(resolved_entry['type'])
         }
         self.addomain.dncache[ADUtils.normalize_dn(entry['dn'])] = linkentry
+        sam = ADUtils.get_entry_property(entry, 'sAMAccountName', '')
+        if sam and resolved_entry['objectid']:
+            self.addomain.samobjectcache.put(str(sam).lower(), linkentry)
+        spns = ADUtils.get_entry_property(entry, 'servicePrincipalName', [])
+        if isinstance(spns, str):
+            spns = [spns]
+        if spns and resolved_entry['objectid']:
+            for spn in spns:
+                if spn:
+                    self.addomain.spncache.put(str(spn).lower(), linkentry)
         if acl:
-            if self.disable_pooling:
-                self.process_acldata(parse_binary_acl(user, 'user', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map))
-            else:
-                self.aclenumerator.pool.apply_async(parse_binary_acl, args=(user, 'user', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map), callback=self.process_acldata)
+            self._submit_acl(user, 'user', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True))
         else:
             self.result_q.put(user)
 
@@ -307,7 +344,6 @@ class MembershipEnumerator(object):
         # Should we include extra properties in the query?
         with_properties = 'objectprops' in self.collect
         acl = 'acl' in self.collect
-        entries = self.addc.get_users(include_properties=with_properties, acl=acl)
         if self.addc.partition_ldap:
             self._collect(
                 'users', filename, 'users',
@@ -316,6 +352,7 @@ class MembershipEnumerator(object):
                 self.write_default_users)
             return
 
+        entries = self.addc.get_users(include_properties=with_properties, acl=acl)
         logging.debug('Writing users to file: %s', filename)
 
         # Use a separate queue for processing the results
@@ -323,22 +360,15 @@ class MembershipEnumerator(object):
         writer_status = self._start_writer(OutputWorker.membership_write_worker, (self.result_q, 'users', filename))
 
         if acl and not self.disable_pooling:
-            self.aclenumerator.init_pool()
-            self._acl_pool_open = True
+            self._open_acl_pool()
 
         # This loops over a generator, results are fetched from LDAP on the go
-        for entry in entries:
-            self._process_user(entry, with_properties, acl)
-
-        self.write_default_users()
-
-        # If we are parsing ACLs, close the parsing pool first
-        # then close the result queue and join it
-        if acl and not self.disable_pooling:
-            self.aclenumerator.pool.close()
-            self.aclenumerator.pool.join()
-            self.result_q.put(None)
-        else:
+        try:
+            for entry in entries:
+                self._process_user(entry, with_properties, acl)
+            self.write_default_users()
+        finally:
+            self._close_acl_pool()
             self.result_q.put(None)
         self._finish_writer('users', writer_status)
 
@@ -346,8 +376,7 @@ class MembershipEnumerator(object):
 
     def _fill_groups(self, entries, with_properties, acl, is_highvalue):
         if acl and not self.disable_pooling:
-            self.aclenumerator.init_pool()
-            self._acl_pool_open = True
+            self._open_acl_pool()
         for entry in entries:
             self._process_group(entry, with_properties, acl, is_highvalue)
 
@@ -356,7 +385,7 @@ class MembershipEnumerator(object):
         try:
             sid = entry['attributes']['objectSid']
         except KeyError:
-            logging.warning('Could not determine SID for group %s', entry['attributes']['distinguishedName'])
+            logging.warning('Could not determine SID for group %s', ADUtils.get_entry_property(entry, 'distinguishedName', ''))
             return
         group = {
             "ObjectIdentifier": sid,
@@ -365,11 +394,12 @@ class MembershipEnumerator(object):
                 "domainsid": self.addomain.domain_object.sid,
                 "highvalue": is_highvalue(sid),
                 "name": resolved_entry['principal'],
-                "distinguishedname": ADUtils.get_entry_property(entry, 'distinguishedName').upper()
+                "distinguishedname": ADUtils.get_entry_property(entry, 'distinguishedName', '').upper()
             },
             "ContainedBy": None,
             "Members": [],
             "Aces": [],
+            "HasSIDHistory": [],
             "IsDeleted": ADUtils.get_entry_property(entry, 'isDeleted', default=False)
         }
         if sid in ADUtils.WELLKNOWN_SIDS:
@@ -383,6 +413,12 @@ class MembershipEnumerator(object):
                 group['Properties']['whencreated'] = whencreated
             else:
                 group['Properties']['whencreated'] = calendar.timegm(whencreated.timetuple())
+            group['Properties']['sidhistory'] = [
+                LDAP_SID(bsid).formatCanonical()
+                for bsid in ADUtils.get_entry_property(entry, 'sIDHistory', [])
+            ]
+            for historysid in group['Properties']['sidhistory']:
+                group['HasSIDHistory'].append(self.aceresolver.resolve_sid(historysid))
         members = ADUtils.get_entry_property(entry, 'member', default=[])
         if members is None:
             members = []
@@ -400,10 +436,7 @@ class MembershipEnumerator(object):
         }
         self.addomain.dncache[ADUtils.normalize_dn(ADUtils.get_entry_property(entry, 'distinguishedName'))] = link_output
         if acl:
-            if self.disable_pooling:
-                self.process_acldata(parse_binary_acl(group, 'group', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map))
-            else:
-                self.aclenumerator.pool.apply_async(parse_binary_acl, args=(group, 'group', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map), callback=self.process_acldata)
+            self._submit_acl(group, 'group', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True))
         else:
             self.result_q.put(group)
 
@@ -441,21 +474,14 @@ class MembershipEnumerator(object):
         writer_status = self._start_writer(OutputWorker.membership_write_worker, (self.result_q, 'groups', filename))
 
         if acl and not self.disable_pooling:
-            self.aclenumerator.init_pool()
-            self._acl_pool_open = True
+            self._open_acl_pool()
 
-        for entry in entries:
-            self._process_group(entry, with_properties, acl, is_highvalue)
-
-        self.write_default_groups()
-
-        # If we are parsing ACLs, close the parsing pool first
-        # then close the result queue and join it
-        if acl and not self.disable_pooling:
-            self.aclenumerator.pool.close()
-            self.aclenumerator.pool.join()
-            self.result_q.put(None)
-        else:
+        try:
+            for entry in entries:
+                self._process_group(entry, with_properties, acl, is_highvalue)
+            self.write_default_groups()
+        finally:
+            self._close_acl_pool()
             self.result_q.put(None)
         self._finish_writer('groups', writer_status)
 
@@ -463,8 +489,7 @@ class MembershipEnumerator(object):
 
     def _fill_computers(self, entries, acl):
         if acl and not self.disable_pooling:
-            self.aclenumerator.init_pool()
-            self._acl_pool_open = True
+            self._open_acl_pool()
         for entry in entries:
             self._process_computer(entry, acl)
 
@@ -476,21 +501,37 @@ class MembershipEnumerator(object):
         if not hostname:
             logging.debug('Invalid computer object without hostname: %s', samname)
             hostname = ''
-        cobject = ADComputer(hostname=hostname, samname=samname, ad=self.addomain, addc=self.addc, objectsid=entry['attributes']['objectSid'])
-        cache_name = hostname[0] if isinstance(hostname, (list, tuple)) and hostname else hostname
-        host_key = str(cache_name).rstrip('.').lower() if cache_name else ''
         sid = ADUtils.get_entry_property(entry, 'objectSid', '')
         if isinstance(sid, (list, tuple)):
             sid = sid[0] if sid else ''
+        if not sid:
+            logging.warning('Skipping computer %s without objectSid', hostname or samname)
+            return
+        cobject = ADComputer(hostname=hostname, samname=samname, ad=self.addomain, addc=self.addc, objectsid=sid)
+        cacheitem = {
+            "ObjectIdentifier": sid,
+            "ObjectType": "Computer",
+        }
+        dn = ADUtils.get_entry_property(entry, 'distinguishedName', '')
+        if dn:
+            self.addomain.dncache[ADUtils.normalize_dn(dn)] = cacheitem
+        cache_name = hostname[0] if isinstance(hostname, (list, tuple)) and hostname else hostname
+        host_key = str(cache_name).rstrip('.').lower() if cache_name else ''
         if host_key and sid:
             self.addomain.computersidcache.put(host_key, sid)
+        if samname and sid:
+            self.addomain.samobjectcache.put(str(samname).lower(), cacheitem)
+        spns = ADUtils.get_entry_property(entry, 'servicePrincipalName', [])
+        if isinstance(spns, str):
+            spns = [spns]
+        if spns and sid:
+            for spn in spns:
+                if spn:
+                    self.addomain.spncache.put(str(spn).lower(), cacheitem)
         cobject.primarygroup = MembershipEnumerator.get_primary_membership(entry)
         computer = cobject.get_bloodhound_data(entry, self.collect, skip_acl=True)
         if acl:
-            if self.disable_pooling:
-                self.process_acldata(parse_binary_acl(computer, 'computer', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map))
-            else:
-                self.aclenumerator.pool.apply_async(parse_binary_acl, args=(computer, 'computer', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map), callback=self.process_acldata)
+            self._submit_acl(computer, 'computer', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True))
         else:
             self.result_q.put(computer)
 
@@ -521,19 +562,14 @@ class MembershipEnumerator(object):
         writer_status = self._start_writer(OutputWorker.membership_write_worker, (self.result_q, 'computers', filename))
 
         if acl and not self.disable_pooling:
-            self.aclenumerator.init_pool()
+            self._open_acl_pool()
 
         # This loops over the cached entries
-        for entry in entries:
-            self._process_computer(entry, acl)
-
-        # If we are parsing ACLs, close the parsing pool first
-        # then close the result queue and join it
-        if acl and not self.disable_pooling:
-            self.aclenumerator.pool.close()
-            self.aclenumerator.pool.join()
-            self.result_q.put(None)
-        else:
+        try:
+            for entry in entries:
+                self._process_computer(entry, acl)
+        finally:
+            self._close_acl_pool()
             self.result_q.put(None)
         self._finish_writer('computers', writer_status)
 
@@ -541,17 +577,16 @@ class MembershipEnumerator(object):
 
     def _fill_gpos(self, entries, with_properties, acl):
         if acl and not self.disable_pooling:
-            self.aclenumerator.init_pool()
-            self._acl_pool_open = True
+            self._open_acl_pool()
         for entry in entries:
             self._process_gpo(entry, with_properties, acl)
 
     def _process_gpo(self, entry, with_properties, acl):
-        try:
-            guid = entry['attributes']['objectGUID'][1:-1].upper()
-        except KeyError:
-            logging.warning('Could not determine GUID for GPO %s', entry['attributes']['distinguishedName'])
+        raw_guid = ADUtils.get_entry_property(entry, 'objectGUID', '')
+        if not raw_guid or not isinstance(raw_guid, str):
+            logging.warning('Could not determine GUID for GPO %s', ADUtils.get_entry_property(entry, 'distinguishedName', ''))
             return
+        guid = raw_guid[1:-1].upper() if raw_guid.startswith('{') and raw_guid.endswith('}') else raw_guid.upper()
         gpo = {
             "ObjectIdentifier": guid,
             "Properties": {
@@ -579,10 +614,7 @@ class MembershipEnumerator(object):
         }
         self.addomain.dncache[ADUtils.normalize_dn(ADUtils.get_entry_property(entry, 'distinguishedName'))] = link_output
         if acl:
-            if self.disable_pooling:
-                self.process_acldata(parse_binary_acl(gpo, 'gpo', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map))
-            else:
-                self.aclenumerator.pool.apply_async(parse_binary_acl, args=(gpo, 'gpo', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map), callback=self.process_acldata)
+            self._submit_acl(gpo, 'gpo', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True))
         else:
             self.result_q.put(gpo)
 
@@ -609,37 +641,30 @@ class MembershipEnumerator(object):
         writer_status = self._start_writer(OutputWorker.membership_write_worker, (self.result_q, 'gpos', filename))
 
         if acl and not self.disable_pooling:
-            self.aclenumerator.init_pool()
+            self._open_acl_pool()
 
-        for entry in entries:
-            self._process_gpo(entry, with_properties, acl)
-
-            # self.write_default_groups()
-
-        # If we are parsing ACLs, close the parsing pool first
-        # then close the result queue and join it
-        if acl and not self.disable_pooling:
-            self.aclenumerator.pool.close()
-            self.aclenumerator.pool.join()
-            self.result_q.put(None)
-        else:
+        try:
+            for entry in entries:
+                self._process_gpo(entry, with_properties, acl)
+        finally:
+            self._close_acl_pool()
             self.result_q.put(None)
         self._finish_writer('gpos', writer_status)
 
         logging.debug('Finished writing GPO')
 
     def _process_ou(self, entry, with_properties, acl):
-        try:
-            guid = entry['attributes']['objectGUID'][1:-1].upper()
-        except KeyError:
-            logging.warning('Could not determine GUID for OU %s', entry['attributes']['distinguishedName'])
+        raw_guid = ADUtils.get_entry_property(entry, 'objectGUID', '')
+        if not raw_guid or not isinstance(raw_guid, str):
+            logging.warning('Could not determine GUID for OU %s', ADUtils.get_entry_property(entry, 'distinguishedName', ''))
             return
+        guid = raw_guid[1:-1].upper() if raw_guid.startswith('{') and raw_guid.endswith('}') else raw_guid.upper()
         ou = {
                 "ObjectIdentifier": guid,
                 "Properties": {
                     "domain": self.addomain.domain.upper(),
-                    "name": '%s@%s' % (ADUtils.get_entry_property(entry, 'name').upper(), self.addomain.domain.upper()),
-                    "distinguishedname": ADUtils.get_entry_property(entry, 'distinguishedName').upper(),
+                    "name": '%s@%s' % (ADUtils.get_entry_property(entry, 'name', '').upper(), self.addomain.domain.upper()),
+                    "distinguishedname": ADUtils.get_entry_property(entry, 'distinguishedName', '').upper(),
                     "domainsid": self.addomain.domain_object.sid,
                     "highvalue": False,
                     # Ref: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gpol/08090b22-bc16-49f4-8e10-f27a8fb16d18
@@ -701,12 +726,7 @@ class MembershipEnumerator(object):
         # If we are enumerating ACLs, we break out of the loop here
         # this is because parsing ACLs is computationally heavy and therefor is done in subprocesses
         if acl:
-            if self.disable_pooling:
-                # Debug mode, don't run this pooled since it hides exceptions
-                self.process_acldata(parse_binary_acl(ou, 'organizational-unit', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map))
-            else:
-                # Process ACLs in separate processes, then call the processing function to resolve entries and write them to file
-                self.aclenumerator.pool.apply_async(parse_binary_acl, args=(ou, 'organizational-unit', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map), callback=self.process_acldata)
+            self._submit_acl(ou, 'organizational-unit', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True))
         else:
             # Write it to the queue -> write to file in separate thread
             # this is solely for consistency with acl parsing, the performance improvement is probably minimal
@@ -715,17 +735,17 @@ class MembershipEnumerator(object):
     def _process_container(self, entry, with_properties, acl):
         if ADUtils.is_filtered_container(ADUtils.get_entry_property(entry, 'distinguishedName')):
             return
-        try:
-            guid = entry['attributes']['objectGUID'][1:-1].upper()
-        except KeyError:
-            logging.warning('Could not determine GUID for container %s', entry['attributes']['distinguishedName'])
+        raw_guid = ADUtils.get_entry_property(entry, 'objectGUID', '')
+        if not raw_guid or not isinstance(raw_guid, str):
+            logging.warning('Could not determine GUID for container %s', ADUtils.get_entry_property(entry, 'distinguishedName', ''))
             return
+        guid = raw_guid[1:-1].upper() if raw_guid.startswith('{') and raw_guid.endswith('}') else raw_guid.upper()
         container = {
                 "ObjectIdentifier": guid,
                 "Properties": {
                     "domain": self.addomain.domain.upper(),
-                    "name": '%s@%s' % (ADUtils.get_entry_property(entry, 'name').upper(), self.addomain.domain.upper()),
-                    "distinguishedname": ADUtils.get_entry_property(entry, 'distinguishedName').upper(),
+                    "name": '%s@%s' % (ADUtils.get_entry_property(entry, 'name', '').upper(), self.addomain.domain.upper()),
+                    "distinguishedname": ADUtils.get_entry_property(entry, 'distinguishedName', '').upper(),
                     "domainsid": self.addomain.domain_object.sid,
                     "highvalue": False,
                 },
@@ -761,19 +781,14 @@ class MembershipEnumerator(object):
         # Create cache entry for links
         link_output = {
             "ObjectIdentifier": container['ObjectIdentifier'],
-            "ObjectType": 'container'
+            "ObjectType": 'Container'
         }
         self.addomain.dncache[ADUtils.normalize_dn(ADUtils.get_entry_property(entry, 'distinguishedName'))] = link_output
 
         # If we are enumerating ACLs, we break out of the loop here
         # this is because parsing ACLs is computationally heavy and therefor is done in subprocesses
         if acl:
-            if self.disable_pooling:
-                # Debug mode, don't run this pooled since it hides exceptions
-                self.process_acldata(parse_binary_acl(container, 'container', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map))
-            else:
-                # Process ACLs in separate processes, then call the processing function to resolve entries and write them to file
-                self.aclenumerator.pool.apply_async(parse_binary_acl, args=(container, 'container', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map), callback=self.process_acldata)
+            self._submit_acl(container, 'container', ADUtils.get_entry_property(entry, 'nTSecurityDescriptor', raw=True))
         else:
             # Write it to the queue -> write to file in separate thread
             # this is solely for consistency with acl parsing, the performance improvement is probably minimal
@@ -781,15 +796,13 @@ class MembershipEnumerator(object):
 
     def _fill_ous(self, entries, with_properties, acl):
         if acl and not self.disable_pooling:
-            self.aclenumerator.init_pool()
-            self._acl_pool_open = True
+            self._open_acl_pool()
         for entry in entries:
             self._process_ou(entry, with_properties, acl)
 
     def _fill_containers(self, entries, with_properties, acl):
         if acl and not self.disable_pooling:
-            self.aclenumerator.init_pool()
-            self._acl_pool_open = True
+            self._open_acl_pool()
         for entry in entries:
             self._process_container(entry, with_properties, acl)
 
@@ -815,20 +828,13 @@ class MembershipEnumerator(object):
         writer_status = self._start_writer(OutputWorker.membership_write_worker, (self.result_q, 'ous', filename))
 
         if acl and not self.disable_pooling:
-            self.aclenumerator.init_pool()
+            self._open_acl_pool()
 
-        for entry in entries:
-            self._process_ou(entry, with_properties, acl)
-
-            # self.write_default_groups()
-
-        # If we are parsing ACLs, close the parsing pool first
-        # then close the result queue and join it
-        if acl and not self.disable_pooling:
-            self.aclenumerator.pool.close()
-            self.aclenumerator.pool.join()
-            self.result_q.put(None)
-        else:
+        try:
+            for entry in entries:
+                self._process_ou(entry, with_properties, acl)
+        finally:
+            self._close_acl_pool()
             self.result_q.put(None)
         self._finish_writer('ous', writer_status)
 
@@ -856,18 +862,13 @@ class MembershipEnumerator(object):
         writer_status = self._start_writer(OutputWorker.membership_write_worker, (self.result_q, 'containers', filename))
 
         if acl and not self.disable_pooling:
-            self.aclenumerator.init_pool()
+            self._open_acl_pool()
 
-        for entry in entries:
-            self._process_container(entry, with_properties, acl)
-
-        # If we are parsing ACLs, close the parsing pool first
-        # then close the result queue and join it
-        if acl and not self.disable_pooling:
-            self.aclenumerator.pool.close()
-            self.aclenumerator.pool.join()
-            self.result_q.put(None)
-        else:
+        try:
+            for entry in entries:
+                self._process_container(entry, with_properties, acl)
+        finally:
+            self._close_acl_pool()
             self.result_q.put(None)
         self._finish_writer('containers', writer_status)
 
@@ -875,15 +876,13 @@ class MembershipEnumerator(object):
 
     def parse_gmsa(self, user, entry):
         """
-        Parse GMSA DACL which states which users can read the password
+        Parse GMSA DACL which states which principals can read the managed password.
         """
-        _, aces = parse_binary_acl(user, 'user', ADUtils.get_entry_property(entry, 'msDS-GroupMSAMembership', raw=True), self.addc.objecttype_guid_map)
+        aces = parse_gmsa_acl(ADUtils.get_entry_property(entry, 'msDS-GroupMSAMembership', raw=True))
+        if not aces:
+            return
         processed_aces = self.aceresolver.resolve_aces(aces)
-        for ace in processed_aces:
-            if ace['RightName'] == 'Owner':
-                continue
-            ace['RightName'] = 'ReadGMSAPassword'
-            user['Aces'].append(ace)
+        user['Aces'].extend(processed_aces)
 
     def process_acldata(self, result):
         """
@@ -947,7 +946,7 @@ class MembershipEnumerator(object):
             resolved_entry = ADUtils.resolve_ad_entry(entry)
             memberdata = {
                 "ObjectIdentifier": resolved_entry['objectid'],
-                "ObjectType": resolved_entry['type'].capitalize()
+                "ObjectType": ADUtils.normalize_object_type(resolved_entry['type'])
             }
             group["Members"].append(memberdata)
         self._emit(group)
@@ -1013,12 +1012,18 @@ class MembershipEnumerator(object):
         Run appropriate enumeration tasks
         """
         hydrate_dn_cache(self.addomain, fileNamePrefix, timestamp)
+        # In DCOnly mode, collect computers before users and groups so dncache,
+        # computersidcache, samobjectcache, and spncache are populated locally
+        # before group membership and constrained delegation resolution.
+        if not ('localadmin' in self.collect
+                or 'session' in self.collect
+                or 'loggedon' in self.collect
+                or 'experimental' in self.collect
+                or 'rdp' in self.collect
+                or 'dcom' in self.collect
+                or 'psremote' in self.collect):
+            self.enumerate_computers_dconly(timestamp, fileNamePrefix)
         self.enumerate_users(timestamp, fileNamePrefix)
         self.enumerate_groups(timestamp, fileNamePrefix)
         if 'container' in self.collect:
             self.do_container_collection(timestamp, fileNamePrefix)
-        if not ('localadmin' in self.collect
-                or 'session' in self.collect
-                or 'loggedon' in self.collect
-                or 'experimental' in self.collect):
-            self.enumerate_computers_dconly(timestamp, fileNamePrefix)

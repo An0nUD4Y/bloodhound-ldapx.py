@@ -31,6 +31,7 @@ import ipaddress
 from uuid import UUID
 from dns import resolver
 from ldap3 import ALL_ATTRIBUTES, BASE, SUBTREE, LEVEL
+from ldap3.utils.conv import escape_filter_chars
 from ldap3.core.exceptions import LDAPKeyError, LDAPAttributeError, LDAPCursorError, LDAPNoSuchObjectResult, LDAPSocketReceiveError, LDAPSocketSendError, LDAPCommunicationError
 from ldap3.protocol.microsoft import security_descriptor_control
 from bloodhound.ad.utils import ADUtils, DNSCache, SidCache, SamCache, CollectionException, get_ldap_pacer, ldap_search_count
@@ -147,26 +148,43 @@ class ADDC(ADComputer):
 
     def _resolve_ldap_ip(self, probe=True):
         """
-        Resolve this DC hostname to an address, optionally probing LDAP.
+        Resolve this DC hostname to an address, optionally probing LDAP/LDAPS
+        according to the configured default protocol.
         """
         ip = None
+        use_ldaps = self.ad.ldap_default_protocol == 'ldaps'
+        probe_port = 636 if use_ldaps else 389
+
+        def _probe_address(addr):
+            _conn = None
+            try:
+                _tmp_serv = ldap3.Server(addr, port=probe_port, use_ssl=use_ldaps, connect_timeout=5)
+                _conn = ldap3.Connection(_tmp_serv)
+                _conn.open()
+                return True
+            except (ldap3.core.exceptions.LDAPSocketOpenError, ldap3.core.exceptions.LDAPSSLConfigurationError, OSError):
+                return False
+            except ldap3.core.exceptions.LDAPInvalidServerError:
+                logging.error('LDAP3 did not like address: %s', addr)
+                return False
+            finally:
+                if _conn is not None:
+                    try:
+                        _conn.unbind()
+                    except Exception:
+                        pass
+
         try:
             q = self.ad.dnsresolver.resolve(self.hostname, 'A', tcp=self.ad.dns_tcp)
             for rdata in q:
                 logging.debug('LDAP server IPv4: %s', str(rdata.address))
                 if not probe:
                     return rdata.address
-                logging.debug('Testing resolved hostname connectivity %s', rdata.address)
-                try:
-                    _tmp_serv = ldap3.Server(rdata.address, connect_timeout=5)
-                    _conn = ldap3.Connection(_tmp_serv)
-                    _bind = _conn.bind()
-                except ldap3.core.exceptions.LDAPSocketOpenError:
-                    continue
-                else:
-                    if _conn:
-                        logging.debug('Successful connection to LDAP server on IP: %s', rdata.address)
-                        return rdata.address
+                logging.debug('Testing resolved hostname connectivity %s:%d (%s)',
+                              rdata.address, probe_port, 'ldaps' if use_ldaps else 'ldap')
+                if _probe_address(rdata.address):
+                    logging.debug('Successful connection to LDAP server on IP: %s', rdata.address)
+                    return rdata.address
         except Exception:
             logging.debug('No A records found')
 
@@ -176,21 +194,11 @@ class ADDC(ADComputer):
                 logging.debug('LDAP server IPv6: %s', str(rdata.address))
                 if not probe:
                     return '[%s]' % rdata.address
-                logging.info('Testing resolved hostname connectivity %s', rdata.address)
-                try:
-                    logging.info('Trying LDAP connection to %s', rdata.address)
-                    _tmp_serv = ldap3.Server(rdata.address, connect_timeout=5)
-                    _conn = ldap3.Connection(_tmp_serv)
-                    _bind = _conn.bind()
-                except ldap3.core.exceptions.LDAPSocketOpenError:
-                    continue
-                except ldap3.core.exceptions.LDAPInvalidServerError:
-                    logging.error('LDAP3 did not like address: %s', rdata.address)
-                    continue
-                else:
-                    if _conn:
-                        logging.debug('Successful connection to: %s', rdata.address)
-                        return '[%s]' % rdata.address
+                logging.info('Testing resolved hostname connectivity %s:%d (%s)',
+                             rdata.address, probe_port, 'ldaps' if use_ldaps else 'ldap')
+                if _probe_address(rdata.address):
+                    logging.debug('Successful connection to: %s', rdata.address)
+                    return '[%s]' % rdata.address
         except Exception:
             logging.debug('No AAAA records found')
         return ip
@@ -227,11 +235,12 @@ class ADDC(ADComputer):
         if getattr(self.ad, 'socks_enabled', False):
             gc_host = initial_server
             logging.info('Connecting to GC LDAP server: %s' % gc_host)
-            self.gcldap = self.ad.auth.getLDAPConnection(hostname=self.hostname, ip=gc_host, gc=True,
+            self.gcldap = self.ad.auth.getLDAPConnection(hostname=gc_host, ip=gc_host, gc=True,
                                                          baseDN=self.ad.baseDN, protocol=protocol)
             return self.gcldap is not None
 
         ip = None
+        gc_host = initial_server
         dns_errors = (resolver.NXDOMAIN, resolver.Timeout, resolver.NoAnswer, resolver.NoNameservers)
         try:
             # Convert the hostname to an IP, this prevents ldap3 from doing it
@@ -252,6 +261,9 @@ class ADDC(ADComputer):
                     q = self.ad.dnsresolver.query(server, tcp=self.ad.dns_tcp)
                     for r in q:
                         ip = r.address
+                        gc_host = server
+                        break
+                    if ip is not None:
                         break
                 except dns_errors:
                     continue
@@ -260,7 +272,7 @@ class ADDC(ADComputer):
             logging.error('Could not resolve the IP address of any Global Catalog server')
             return False
 
-        self.gcldap = self.ad.auth.getLDAPConnection(hostname=self.hostname, ip=ip, gc=True,
+        self.gcldap = self.ad.auth.getLDAPConnection(hostname=gc_host, ip=ip, gc=True,
                                                      baseDN=self.ad.baseDN, protocol=protocol)
         return self.gcldap is not None
 
@@ -434,7 +446,7 @@ class ADDC(ADComputer):
 
     def get_netbios_name(self, context):
         try:
-            entries = self.search('(ncname=%s)' % context,
+            entries = self.search('(ncname=%s)' % escape_filter_chars(context),
                                   ['nETBIOSName'],
                                   search_base="CN=Partitions,%s" % self.ldap.server.info.other['configurationNamingContext'][0])
             return next(entries)
@@ -457,7 +469,8 @@ class ADDC(ADComputer):
             self.objecttype_guid_map = dict()
 
         if self.ldap is None:
-            self.ldap_connect()
+            if not self.ldap_connect():
+                raise CollectionException('Could not connect to LDAP server %s' % self.hostname)
 
         prefixes = GUID_SLICES if self.partition_ldap else [None]
         for prefix in prefixes:
@@ -617,9 +630,12 @@ class ADDC(ADComputer):
             d = ADDomain.fromLDAP(entry['attributes']['nCName'])
             # We don't want to add our own domain since this entry doesn't contain the sid
             # which we need later on
-            if entry['attributes']['nCName'] not in self.ad.domains:
-                self.ad.domains[entry['attributes']['nCName']] = entry
-                self.ad.nbdomains[entry['attributes']['nETBIOSName']] = entry
+            nc_name = ADUtils.get_entry_property(entry, 'nCName', '')
+            if nc_name and not any(k.lower() == nc_name.lower() for k in self.ad.domains):
+                self.ad.domains[nc_name] = entry
+                nb_name = ADUtils.get_entry_property(entry, 'nETBIOSName')
+                if isinstance(nb_name, str) and nb_name:
+                    self.ad.nbdomains[nb_name] = entry
 
         # Store this number so we can easily determine if we are in a multi-domain
         # forest later on.
@@ -638,14 +654,14 @@ class ADDC(ADComputer):
             entries = self.search(query,
                                   use_gc=True,
                                   use_resolver=True,
-                                  attributes=['sAMAccountName', 'distinguishedName', 'sAMAccountType', 'objectSid', 'name'],
+                                  attributes=['sAMAccountName', 'distinguishedName', 'sAMAccountType', 'objectSid', 'objectGUID', 'objectClass', 'name'],
                                   search_base=nc,
                                   generator=True)
             for lentry in entries:
                 resolved_entry = ADUtils.resolve_ad_entry(lentry)
                 cacheitem = {
                     "ObjectIdentifier": resolved_entry['objectid'],
-                    "ObjectType": resolved_entry['type'].capitalize()
+                    "ObjectType": ADUtils.normalize_object_type(resolved_entry['type'])
                 }
                 sidcache[resolved_entry['objectid']] = cacheitem
                 dncache[ADUtils.normalize_dn(ADUtils.get_entry_property(lentry, 'distinguishedName'))] = cacheitem
@@ -654,7 +670,7 @@ class ADDC(ADComputer):
     def get_groups(self, include_properties=False, acl=False, guid_prefix=None):
         properties = ['distinguishedName', 'samaccountname', 'samaccounttype', 'objectsid', 'member']
         if include_properties:
-            properties += ['adminCount', 'description', 'whencreated']
+            properties += ['adminCount', 'description', 'whencreated', 'sIDHistory']
         if acl:
             properties += ['nTSecurityDescriptor']
         entries = self.search(guid_filter('(objectClass=group)', guid_prefix),
@@ -707,12 +723,13 @@ class ADDC(ADComputer):
     def get_users(self, include_properties=False, acl=False, guid_prefix=None):
 
         properties = ['sAMAccountName', 'distinguishedName', 'sAMAccountType',
-                      'objectSid', 'primaryGroupID', 'isDeleted', 'objectClass']
+                      'objectSid', 'primaryGroupID', 'isDeleted', 'objectClass',
+                      'userAccountControl']
         if 'ms-DS-GroupMSAMembership'.lower() in self.objecttype_guid_map:
             properties.append('msDS-GroupMSAMembership')
 
         if include_properties:
-            properties += ['servicePrincipalName', 'userAccountControl', 'displayName',
+            properties += ['servicePrincipalName', 'displayName',
                            'lastLogon', 'lastLogonTimestamp', 'pwdLastSet', 'mail', 'title', 'homeDirectory',
                            'description', 'userPassword', 'adminCount', 'msDS-AllowedToDelegateTo', 'sIDHistory',
                            'whencreated', 'unicodepwd', 'scriptpath']
@@ -721,14 +738,15 @@ class ADDC(ADComputer):
         if acl:
             properties.append('nTSecurityDescriptor')
 
+        schema_classes = getattr(getattr(self.ldap.server, 'schema', None), 'object_classes', None) or {}
         # Query for MSA only if server supports it
-        if 'msDS-GroupManagedServiceAccount' in self.ldap.server.schema.object_classes:
+        if 'msDS-GroupManagedServiceAccount' in schema_classes:
             gmsa_filter = '(objectClass=msDS-GroupManagedServiceAccount)'
         else:
             logging.debug('No support for GMSA, skipping in query')
             gmsa_filter = ''
 
-        if 'msDS-ManagedServiceAccount' in self.ldap.server.schema.object_classes:
+        if 'msDS-ManagedServiceAccount' in schema_classes:
             smsa_filter = '(objectClass=msDS-ManagedServiceAccount)'
         else:
             logging.debug('No support for SMSA, skipping in query')
@@ -773,13 +791,14 @@ class ADDC(ADComputer):
                 properties.append('mslaps-passwordexpirationtime')
             properties.append('nTSecurityDescriptor')
 
+        schema_classes = getattr(getattr(self.ldap.server, 'schema', None), 'object_classes', None) or {}
         # Exclude MSA only if server supports it
-        if 'msDS-GroupManagedServiceAccount' in self.ldap.server.schema.object_classes:
+        if 'msDS-GroupManagedServiceAccount' in schema_classes:
             gmsa_filter = '(!(objectClass=msDS-GroupManagedServiceAccount))'
         else:
             gmsa_filter = ''
 
-        if 'msDS-ManagedServiceAccount' in self.ldap.server.schema.object_classes:
+        if 'msDS-ManagedServiceAccount' in schema_classes:
             smsa_filter = '(!(objectClass=msDS-ManagedServiceAccount))'
         else:
             smsa_filter = ''
@@ -802,30 +821,50 @@ class ADDC(ADComputer):
         Get all computer objects. This is the function used when we do computer enumeration, in which case these
         items are cached first. Calls the function with generator above to create the list.
         """
-
-        entries = self.get_computers(include_properties, acl)
+        def _iter_entries():
+            if self.partition_ldap:
+                for prefix in GUID_SLICES:
+                    for item in self.get_computers(include_properties, acl, guid_prefix=prefix):
+                        yield item
+            else:
+                for item in self.get_computers(include_properties, acl):
+                    yield item
 
         entriesNum = 0
-        for entry in entries:
+        for entry in _iter_entries():
             entriesNum += 1
             # Resolve it first for DN cache
             resolved_entry = ADUtils.resolve_ad_entry(entry)
             cacheitem = {
                 "ObjectIdentifier": resolved_entry['objectid'],
-                "ObjectType": resolved_entry['type'].capitalize()
+                "ObjectType": ADUtils.normalize_object_type(resolved_entry['type'])
             }
-            self.ad.dncache[ADUtils.normalize_dn(ADUtils.get_entry_property(entry, 'distinguishedName', ''))] = cacheitem
+            dn = ADUtils.get_entry_property(entry, 'distinguishedName', '')
+            self.ad.dncache[ADUtils.normalize_dn(dn)] = cacheitem
             # This list is used to process computers later on
-            self.ad.computers[ADUtils.get_entry_property(entry, 'distinguishedName', '')] = entry
-            host = ADUtils.get_entry_property(entry, 'dNSHostname', '')
+            self.ad.computers[dn] = entry
+            sid = ADUtils.get_entry_property(entry, 'objectSid', '')
+            if isinstance(sid, (list, tuple)):
+                sid = sid[0] if sid else ''
+            host = ADUtils.get_entry_property(entry, 'dNSHostName', '')
             if isinstance(host, (list, tuple)):
                 host = host[0] if host else ''
-            if host:
-                self.ad.computersidcache.put(str(host).rstrip('.').lower(), entry['attributes']['objectSid'])
+            if host and sid:
+                self.ad.computersidcache.put(str(host).rstrip('.').lower(), sid)
+            sam = ADUtils.get_entry_property(entry, 'sAMAccountName', '')
+            if sam and sid:
+                self.ad.samobjectcache.put(str(sam).lower(), cacheitem)
+            spns = ADUtils.get_entry_property(entry, 'servicePrincipalName', [])
+            if isinstance(spns, str):
+                spns = [spns]
+            if spns and sid:
+                for spn in spns:
+                    if spn:
+                        self.ad.spncache.put(str(spn).lower(), cacheitem)
 
         logging.info('Found %u computers', entriesNum)
 
-        return entries
+        return self.ad.computers
 
     def get_memberships(self):
         entries = self.search('(|(memberof=*)(primarygroupid=*))',
@@ -921,6 +960,9 @@ class AD(object):
         self.newsidcache = SidCache()
         # Create SID cache for computer accounts
         self.computersidcache = SidCache()
+        # In-memory SPN and sAMAccountName caches for OPSEC-safe delegation resolution
+        self.spncache = SidCache()
+        self.samobjectcache = SidCache()
         # Object Resolver, initialized later
         self.objectresolver = None
         # Number of domains within the forest
@@ -931,7 +973,7 @@ class AD(object):
         self.has_lapsv2 = False
         # Does the schema have msDS-KeyCredentialLink
         self.has_keycredlink = False
-        if domain is not None:
+        if domain:
             self.baseDN = ADUtils.domain2ldap(domain)
         else:
             self.baseDN = None
@@ -994,6 +1036,7 @@ class AD(object):
             # in which case the resolver will autocomplete our request
             query = basequery
 
+        dns_errors = (resolver.NXDOMAIN, resolver.Timeout, resolver.NoAnswer, resolver.NoNameservers)
         try:
 
             q = self.dnsresolver.query(query, 'SRV', tcp=self.dns_tcp)
@@ -1015,7 +1058,7 @@ class AD(object):
                 if dc not in self._dcs:
                     self._dcs.append(dc)
 
-        except resolver.NXDOMAIN:
+        except dns_errors:
             pass
 
         try:
@@ -1026,7 +1069,7 @@ class AD(object):
                 if gc not in self._gcs:
                     self._gcs.append(gc)
 
-        except resolver.NXDOMAIN:
+        except dns_errors:
             # Only show warning if we don't already have a GC specified manually
             if options and not options.global_catalog:
                 if not options.disable_autogc:
@@ -1046,7 +1089,7 @@ class AD(object):
                 if kdc not in self._kdcs:
                     self._kdcs.append(kdc)
                     self.auth.kdc = self._kdcs[0]
-        except resolver.NXDOMAIN:
+        except dns_errors:
             pass
 
         # Fix for below in case domain was not found via DNS
@@ -1059,11 +1102,14 @@ class AD(object):
         if self.auth.userdomain and self.auth.userdomain.lower() != ad_domain.lower():
             # Resolve KDC for user auth domain
             kquery = '_kerberos._tcp.dc._msdcs.%s.' % self.auth.userdomain
-            q = self.dnsresolver.query(kquery, 'SRV', tcp=self.dns_tcp)
-            for r in q:
-                kdc = str(r.target).rstrip('.')
-                logging.debug('Found KDC for user: %s' % str(r.target).rstrip('.'))
-                self.auth.userdomain_kdc = kdc
+            try:
+                q = self.dnsresolver.query(kquery, 'SRV', tcp=self.dns_tcp)
+                for r in q:
+                    kdc = str(r.target).rstrip('.')
+                    logging.debug('Found KDC for user: %s' % str(r.target).rstrip('.'))
+                    self.auth.userdomain_kdc = kdc
+            except dns_errors:
+                logging.debug('Could not resolve KDC for user domain %s via DNS', self.auth.userdomain)
         else:
             self.auth.userdomain_kdc = self.auth.kdc
 
@@ -1105,7 +1151,7 @@ class AD(object):
             return None
         linkentry = {
             "ObjectIdentifier": resolved_entry['objectid'],
-            "ObjectType": resolved_entry['type'].capitalize()
+            "ObjectType": ADUtils.normalize_object_type(resolved_entry['type'])
         }
         for key in keys:
             self.dncache[key] = linkentry

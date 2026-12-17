@@ -30,6 +30,12 @@ import os
 MAX_ENTRIES = 40000
 
 
+def _rotated_path(filename, filenumber):
+    if filename.endswith('.json'):
+        return '%s_%02d.json' % (filename[:-5], filenumber)
+    return '%s_%02d' % (filename, filenumber)
+
+
 def _open_partial(final_name):
     partial = final_name + '.partial'
     handle = codecs.open(partial, 'w', 'utf-8')
@@ -116,7 +122,7 @@ class OutputWorker(object):
                 computers_out.write('],"meta":{"methods":0,"type":"computers","count":%d, "version":6}}' % current_num_computers)
                 _publish(computers_out, partial, current_final)
                 filenumber += 1
-                current_final = computers_filename.replace('.json', '_%02d.json' % filenumber)
+                current_final = _rotated_path(computers_filename, filenumber)
                 computers_out, partial = _open_partial(current_final)
                 current_num_computers = 0
                 computers_out.write('{"data":[')
@@ -183,7 +189,7 @@ class OutputWorker(object):
                 membership_out.write('],"meta":{"methods":0,"type":"%s","count":%d, "version":6}}' % (enumtype, current_num_members))
                 _publish(membership_out, partial, current_final)
                 filenumber += 1
-                current_final = filename.replace('.json', '_%02d.json' % filenumber)
+                current_final = _rotated_path(filename, filenumber)
                 membership_out, partial = _open_partial(current_final)
                 current_num_members = 0
                 membership_out.write('{"data":[')

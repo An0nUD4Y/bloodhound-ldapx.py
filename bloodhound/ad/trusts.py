@@ -86,22 +86,52 @@ class ADDomainTrust(object):
         trusttype = 'Unknown'
         is_transitive = False
         sid_filtering = True
+        tgt_delegation = False
+
+        try:
+            raw_type = int(self.type) if self.type is not None else None
+        except (TypeError, ValueError):
+            raw_type = None
+
+        try:
+            trust_attrs = int(self.flags) if self.flags is not None else 0
+        except (TypeError, ValueError):
+            trust_attrs = 0
 
         if self.has_flag('WITHIN_FOREST'):
             trusttype = 'ParentChild'
             is_transitive = True
             sid_filtering = self.has_flag('QUARANTINED_DOMAIN')
+            tgt_delegation = not self.has_flag('CROSS_ORGANIZATION_NO_TGT_DELEGATION')
         elif self.has_flag('FOREST_TRANSITIVE'):
             trusttype = 'Forest'
             is_transitive = True
-            # SID filtering is disabled if this flag is set
-            sid_filtering = not self.has_flag('TREAT_AS_EXTERNAL')
-        elif self.has_flag('TREAT_AS_EXTERNAL') or self.has_flag('CROSS_ORGANIZATION'):
+            # On forest trusts SID filtering is enabled by default unless TREAT_AS_EXTERNAL
+            # is set without QUARANTINED_DOMAIN.
+            sid_filtering = self.has_flag('QUARANTINED_DOMAIN') or not self.has_flag('TREAT_AS_EXTERNAL')
+            tgt_delegation = (
+                self.has_flag('CROSS_ORGANIZATION_ENABLE_TGT_DELEGATION')
+                and not self.has_flag('CROSS_ORGANIZATION_NO_TGT_DELEGATION')
+            )
+        elif (self.has_flag('TREAT_AS_EXTERNAL')
+              or self.has_flag('CROSS_ORGANIZATION')
+              or self.has_flag('QUARANTINED_DOMAIN')
+              or self.has_flag('NON_TRANSITIVE')
+              or raw_type in (self.trust_type['UPLEVEL'], self.trust_type['DOWNLEVEL'])):
             trusttype = 'External'
             is_transitive = False
-            sid_filtering = True
+            sid_filtering = self.has_flag('QUARANTINED_DOMAIN')
+            tgt_delegation = (
+                self.has_flag('CROSS_ORGANIZATION_ENABLE_TGT_DELEGATION')
+                and not self.has_flag('CROSS_ORGANIZATION_NO_TGT_DELEGATION')
+            )
         else:
             is_transitive = not self.has_flag('NON_TRANSITIVE')
+            sid_filtering = self.has_flag('QUARANTINED_DOMAIN')
+            tgt_delegation = (
+                self.has_flag('CROSS_ORGANIZATION_ENABLE_TGT_DELEGATION')
+                and not self.has_flag('CROSS_ORGANIZATION_NO_TGT_DELEGATION')
+            )
 
         # Make sure this is an int
         try:
@@ -115,6 +145,8 @@ class ADDomainTrust(object):
             "IsTransitive": is_transitive,
             "TrustDirection": trust_direction,
             "TrustType": trusttype,
-            "SidFilteringEnabled": sid_filtering
+            "SidFilteringEnabled": sid_filtering,
+            "TrustAttributes": trust_attrs,
+            "TGTDelegationEnabled": tgt_delegation,
         }
         return out

@@ -370,7 +370,8 @@ class ADAuthentication(object):
         client = creds['client'].prettyPrint()
         if isinstance(client, bytes):
             client = client.decode('utf-8', 'replace')
-        expected = '%s@%s' % (self.username, self.domain.upper())
+        expected_realm = (self.userdomain or self.domain).upper()
+        expected = '%s@%s' % (self.username, expected_realm)
         if expected.upper() != client.upper():
             logging.warning('LDAP service ticket in ccache is for %s, not %s', client, expected)
             return False
@@ -410,10 +411,7 @@ class ADAuthentication(object):
         creds = ccache.getCredential(principal, anySPN=False)
         if creds is not None:
             TGT = creds.toTGT()
-            # This we store for later
-            self.tgt = TGT
             tgt, cipher, session_key = TGT['KDC_REP'], TGT['cipher'], TGT['sessionKey']
-            logging.info('Using TGT from cache')
         else:
             logging.debug("No valid credentials found in cache. ")
             return False
@@ -425,12 +423,15 @@ class ADAuthentication(object):
 
         tgt_principal = Principal()
         tgt_principal.from_asn1(decoded_tgt, 'crealm', 'cname')
-        expected_principal = '%s@%s' % (self.username.lower(), self.domain.upper())
+        expected_realm = (self.userdomain or self.domain).upper()
+        expected_principal = '%s@%s' % (self.username.lower(), expected_realm)
         if expected_principal.upper() != str(tgt_principal).upper():
             logging.warning('Username in ccache file does not match supplied username! %s != %s', tgt_principal, expected_principal)
+            self.tgt = None
             return False
         else:
             logging.info('Found TGT with correct principal in ccache file.')
+            self.tgt = TGT
         return True
 
 

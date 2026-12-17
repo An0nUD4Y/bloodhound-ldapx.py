@@ -31,10 +31,24 @@ class ObjectResolver(object):
     should be resolved in the GC to see which domain they belong to, or SIDs which have to be
     resolved somewhere else. This resolver is thread-safe.
     """
+    RESOLVER_ATTRIBUTES = [
+        'sAMAccountName', 'distinguishedName', 'sAMAccountType',
+        'objectSid', 'objectGUID', 'objectClass', 'name',
+    ]
+
     def __init__(self, addomain, addc):
         self.addomain = addomain
         self.addc = addc
         self.lock = threading.Lock()
+
+    def _ensure_conn(self, use_gc):
+        if use_gc:
+            if not self.addc.gcldap:
+                return self.addc.gc_connect()
+            return True
+        if not self.addc.resolverldap:
+            return self.addc.ldap_connect(resolver=True)
+        return True
 
     def resolve_distinguishedname(self, distinguishedname, use_gc=True):
         """
@@ -42,14 +56,9 @@ class ObjectResolver(object):
         Returns a single LDAP entry
         """
         with self.lock:
-            if use_gc and not self.addc.gcldap:
-                if not self.addc.gc_connect():
-                    # Error connecting, bail
-                    return None
-            if not use_gc and not self.addc.resolverldap:
-                if not self.addc.ldap_connect(resolver=True):
-                    # Error connecting, bail
-                    return None
+            if not self._ensure_conn(use_gc):
+                # Error connecting, bail
+                return None
             if use_gc:
                 logging.debug('Querying GC for DN %s', distinguishedname)
             else:
@@ -57,7 +66,7 @@ class ObjectResolver(object):
             distinguishedname = self.addc.ldap_get_single(distinguishedname,
                                                           use_gc=use_gc,
                                                           use_resolver=True,
-                                                          attributes=['sAMAccountName', 'distinguishedName', 'sAMAccountType', 'objectSid', 'name'])
+                                                          attributes=self.RESOLVER_ATTRIBUTES)
             return distinguishedname
 
     def resolve_samname(self, samname, use_gc=True, allow_filter=False):
@@ -71,40 +80,86 @@ class ObjectResolver(object):
         else:
             safename = samname
         with self.lock:
+            if not self._ensure_conn(use_gc):
+                return None
             if use_gc:
-                if not self.addc.gcldap:
-                    if not self.addc.gc_connect():
-                        # Error connecting, bail
-                        return None
                 logging.debug('Querying GC for SAM Name %s', samname)
             else:
                 logging.debug('Querying LDAP for SAM Name %s', samname)
             entries = self.addc.search(search_base="",
                                        search_filter='(sAMAccountName=%s)' % safename,
                                        use_gc=use_gc,
-                                       attributes=['sAMAccountName', 'distinguishedName', 'sAMAccountType', 'objectSid', 'name'])
+                                       use_resolver=True,
+                                       attributes=self.RESOLVER_ATTRIBUTES)
             # This uses a generator, however we return a list
             for entry in entries:
                 out.append(entry)
 
         return out
 
-    def resolve_upn(self, upn):
+    def resolve_spn(self, spn, use_gc=True):
         """
-        Resolve a UserPrincipalName in the GC.
+        Resolve an exact servicePrincipalName in LDAP or the GC.
+        Returns a list of LDAP entries.
+        """
+        out = []
+        safespn = escape_filter_chars(spn)
+        with self.lock:
+            if not self._ensure_conn(use_gc):
+                return None
+            if use_gc:
+                logging.debug('Querying GC for SPN %s', spn)
+            else:
+                logging.debug('Querying LDAP for SPN %s', spn)
+            entries = self.addc.search(search_base="",
+                                       search_filter='(servicePrincipalName=%s)' % safespn,
+                                       use_gc=use_gc,
+                                       use_resolver=True,
+                                       attributes=self.RESOLVER_ATTRIBUTES)
+            for entry in entries:
+                out.append(entry)
+        return out
+
+    def resolve_dnshostname(self, hostname, use_gc=True):
+        """
+        Resolve a computer by exact dNSHostName in LDAP or the GC.
+        Returns a single LDAP entry or None.
+        """
+        safehost = escape_filter_chars(hostname)
+        with self.lock:
+            if not self._ensure_conn(use_gc):
+                return None
+            if use_gc:
+                logging.debug('Querying GC for dNSHostName %s', hostname)
+            else:
+                logging.debug('Querying LDAP for dNSHostName %s', hostname)
+            entries = self.addc.search(search_base="",
+                                       search_filter='(&(sAMAccountType=805306369)(dNSHostName=%s))' % safehost,
+                                       use_gc=use_gc,
+                                       use_resolver=True,
+                                       attributes=self.RESOLVER_ATTRIBUTES)
+            for entry in entries:
+                return entry
+        return None
+
+    def resolve_upn(self, upn, use_gc=True):
+        """
+        Resolve a UserPrincipalName in the GC (or domain LDAP when GC is unavailable).
         Returns a single LDAP entry
         """
         safename = escape_filter_chars(upn)
         with self.lock:
-            if not self.addc.gcldap:
-                if not self.addc.gc_connect():
-                    # Error connecting, bail
-                    return None
-            logging.debug('Querying GC for UPN %s', upn)
+            if not self._ensure_conn(use_gc):
+                return None
+            if use_gc:
+                logging.debug('Querying GC for UPN %s', upn)
+            else:
+                logging.debug('Querying LDAP for UPN %s', upn)
             entries = self.addc.search(search_base="",
                                        search_filter='(&(objectClass=user)(userPrincipalName=%s))' % safename,
-                                       use_gc=True,
-                                       attributes=['sAMAccountName', 'distinguishedName', 'sAMAccountType', 'objectSid', 'name'])
+                                       use_gc=use_gc,
+                                       use_resolver=True,
+                                       attributes=self.RESOLVER_ATTRIBUTES)
             for entry in entries:
                 # By definition this can be only one entry
                 return entry
@@ -115,14 +170,8 @@ class ObjectResolver(object):
         Returns a single LDAP entry
         """
         with self.lock:
-            if use_gc and not self.addc.gcldap:
-                if not self.addc.gc_connect():
-                    # Error connecting, bail
-                    return None
-            if not use_gc and not self.addc.resolverldap:
-                if not self.addc.ldap_connect(resolver=True):
-                    # Error connecting, bail
-                    return None
+            if not self._ensure_conn(use_gc):
+                return None
             if use_gc:
                 base = ""
                 logging.debug('Querying GC for SID %s', sid)
@@ -130,10 +179,10 @@ class ObjectResolver(object):
                 logging.debug('Querying resolver LDAP for SID %s', sid)
                 base = None
             entries = self.addc.search(search_base=base,
-                                       search_filter='(objectSid=%s)' % sid,
+                                       search_filter='(objectSid=%s)' % escape_filter_chars(sid),
                                        use_gc=use_gc,
                                        use_resolver=True,
-                                       attributes=['sAMAccountName', 'distinguishedName', 'sAMAccountType', 'name'])
+                                       attributes=self.RESOLVER_ATTRIBUTES)
             for entry in entries:
                 return entry
 

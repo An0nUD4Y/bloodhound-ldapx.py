@@ -55,7 +55,7 @@ from ldap3.utils.dn import parse_dn
 from bloodhound.ad.utils import ADUtils, AceResolver, ldap_search_count
 from bloodhound.enumeration.acls import (
     SecurityDescriptor, ACE, ACCESS_MASK, ACCESS_ALLOWED_OBJECT_ACE,
-    build_relation,
+    ace_applies, build_relation, check_owner_rights_aces,
 )
 from bloodhound.enumeration.resume import (
     finish_phase, output_filename, phase_part_paths, prepare_phase, valid_phase_count,
@@ -419,7 +419,8 @@ def _der_bytes(value):
 def _parse_basic_constraints(der_bytes):
     """
     Parse basic constraints from a DER certificate.
-    Returns (is_ca, path_length). is_ca is true only when the CA bit is set.
+    Returns (has_path_length_constraint, path_length), matching .NET
+    X509BasicConstraintsExtension.HasPathLengthConstraint / PathLengthConstraint.
     """
     der_bytes = _der_bytes(der_bytes)
     if not der_bytes:
@@ -436,10 +437,121 @@ def _parse_basic_constraints(der_bytes):
             if not bool(bc['ca'].native):
                 return False, 0
             path_len = bc['path_len_constraint'].native
-            return True, path_len if path_len is not None else 0
+            if path_len is not None:
+                return True, int(path_len)
+            return False, 0
     except Exception:
         pass
     return False, 0
+
+
+def _cert_chain_info(der_bytes):
+    """
+    Extract X.509 issuer/subject/SKI/AKI metadata for building BloodHound CE
+    certificate chains across Root, AIA, and Enterprise CAs.
+    """
+    der_bytes = _der_bytes(der_bytes)
+    if not der_bytes:
+        return None
+    thumbprint = _cert_thumbprint(der_bytes)
+    if not thumbprint:
+        return None
+    try:
+        cert = asn1_x509.Certificate.load(der_bytes)
+        tbs = cert['tbs_certificate']
+        subject = tbs['subject'].dump()
+        issuer = tbs['issuer'].dump()
+        ski = cert.key_identifier
+        aki = cert.authority_key_identifier
+        not_after = None
+        try:
+            not_after = tbs['validity']['not_after'].native
+        except Exception:
+            pass
+        is_self_signed = (subject == issuer) and (not aki or not ski or aki == ski)
+        return {
+            'thumbprint': thumbprint,
+            'subject': subject,
+            'issuer': issuer,
+            'ski': bytes(ski) if ski else None,
+            'aki': bytes(aki) if aki else None,
+            'not_after': not_after,
+            'is_self_signed': is_self_signed,
+        }
+    except Exception:
+        return {
+            'thumbprint': thumbprint,
+            'subject': None,
+            'issuer': None,
+            'ski': None,
+            'aki': None,
+            'not_after': None,
+            'is_self_signed': True,
+        }
+
+
+def _find_parent_cert(curr, cert_pool, seen):
+    if not curr or not curr.get('issuer'):
+        return None
+    issuer = curr['issuer']
+    aki = curr.get('aki')
+    ski_matches = []
+    dn_matches = []
+    for tp, cand in cert_pool.items():
+        if tp in seen or cand.get('subject') != issuer:
+            continue
+        if aki and cand.get('ski') == aki:
+            ski_matches.append(cand)
+        else:
+            dn_matches.append(cand)
+    candidates = ski_matches if ski_matches else dn_matches
+    if not candidates:
+        return None
+
+    def _sort_key(item):
+        na = item.get('not_after')
+        if na is None:
+            return (0, 0.0, item['thumbprint'])
+        try:
+            return (1, na.timestamp(), item['thumbprint'])
+        except Exception:
+            return (0, 0.0, item['thumbprint'])
+
+    candidates.sort(key=_sort_key, reverse=True)
+    return candidates[0]
+
+
+def _build_cert_chain(first_der, all_ders, cert_pool):
+    """
+    Build the ordered BloodHound CE certchain [leaf, intermediate..., root]
+    starting from first_der and resolving parent certificates from cert_pool.
+    """
+    local_pool = dict(cert_pool)
+    for raw in all_ders:
+        info = _cert_chain_info(raw)
+        if info:
+            local_pool.setdefault(info['thumbprint'], info)
+
+    first_info = _cert_chain_info(first_der) if first_der else None
+    if not first_info:
+        chain = []
+        for raw in all_ders:
+            tp = _cert_thumbprint(raw)
+            if tp and tp not in chain:
+                chain.append(tp)
+        return chain
+
+    chain = [first_info['thumbprint']]
+    seen = {first_info['thumbprint']}
+    curr = first_info
+    while curr and not curr.get('is_self_signed') and len(chain) < 10:
+        parent = _find_parent_cert(curr, local_pool, seen)
+        if not parent:
+            break
+        chain.append(parent['thumbprint'])
+        seen.add(parent['thumbprint'])
+        curr = parent
+    return chain
 
 
 def _cross_cert_thumbprints(raw_values):
@@ -587,7 +699,26 @@ def _json_safe(value):
 # ADCS ACL parsing
 # ===========================================================================
 
-def parse_certtemplate_acl(entry, acl):
+def _object_ace_applies_to_class(ace_obj, objecttype_guid_map, entrytype):
+    if not ace_obj.acedata.has_flag(ACCESS_ALLOWED_OBJECT_ACE.ACE_OBJECT_TYPE_PRESENT):
+        return True
+    if objecttype_guid_map and entrytype and entrytype in objecttype_guid_map:
+        return ace_applies(ace_obj.acedata.get_object_type().lower(), entrytype, objecttype_guid_map)
+    return False
+
+
+def _inherited_ace_applies(ace_obj, objecttype_guid_map, entrytype):
+    if not (
+        ace_obj.has_flag(ACE.INHERITED_ACE)
+        and ace_obj.acedata.has_flag(ACCESS_ALLOWED_OBJECT_ACE.ACE_INHERITED_OBJECT_TYPE_PRESENT)
+    ):
+        return True
+    if objecttype_guid_map and entrytype and entrytype in objecttype_guid_map:
+        return ace_applies(ace_obj.acedata.get_inherited_object_type().lower(), entrytype, objecttype_guid_map)
+    return True
+
+
+def parse_certtemplate_acl(entry, acl, objecttype_guid_map=None, entrytype='pki-certificate-template'):
     """
     Parse ACL for a certificate template object.
     Returns (entry_with_IsACLProtected, list_of_ace_relations).
@@ -601,15 +732,18 @@ def parse_certtemplate_acl(entry, acl):
 
     ignoresids = ["S-1-3-0", "S-1-5-18", "S-1-5-10"]
 
-    # Owner
-    osid = str(sd.owner_sid)
-    if osid not in ignoresids:
-        relations.append(build_relation(osid, 'Owns', inherited=False))
+    # Owner (only when Owner SID is present in the SD)
+    if sd.owner_sid:
+        osid = str(sd.owner_sid)
+        if osid not in ignoresids:
+            relations.append(build_relation(osid, 'Owns', inherited=False))
 
     for ace_obj in getattr(sd.dacl, "aces", None) or []:
         if ace_obj.ace.AceType not in (0x00, 0x05):
             continue
         if ace_obj.acedata is None:
+            continue
+        if ace_obj.has_flag(ACE.INHERIT_ONLY_ACE):
             continue
 
         sid = str(ace_obj.acedata.sid)
@@ -620,32 +754,34 @@ def parse_certtemplate_acl(entry, acl):
 
         if ace_obj.ace.AceType == 0x05:
             # ACCESS_ALLOWED_OBJECT_ACE
-            if not ace_obj.has_flag(ACE.INHERITED_ACE) and ace_obj.has_flag(ACE.INHERIT_ONLY_ACE):
+            if not _inherited_ace_applies(ace_obj, objecttype_guid_map, entrytype):
                 continue
 
             mask = ace_obj.acedata.mask
+            has_obj_type = ace_obj.acedata.has_flag(ACCESS_ALLOWED_OBJECT_ACE.ACE_OBJECT_TYPE_PRESENT)
+            emitted_generic_write = False
 
-            # --- Generic access ---
-            if mask.has_priv(ACCESS_MASK.GENERIC_ALL):
-                if ace_obj.acedata.has_flag(ACCESS_ALLOWED_OBJECT_ACE.ACE_OBJECT_TYPE_PRESENT):
-                    # Check if it applies to a specific object type we don't care about
-                    pass
-                relations.append(build_relation(sid, 'GenericAll', inherited=is_inherited))
-                continue
+            # --- Generic access (only when unscoped or scoped to this object class) ---
+            if _object_ace_applies_to_class(ace_obj, objecttype_guid_map, entrytype):
+                if mask.has_priv(ACCESS_MASK.GENERIC_ALL):
+                    relations.append(build_relation(sid, 'GenericAll', inherited=is_inherited))
+                    continue
 
-            if mask.has_priv(ACCESS_MASK.GENERIC_WRITE):
-                relations.append(build_relation(sid, 'GenericWrite', inherited=is_inherited))
+                if mask.has_priv(ACCESS_MASK.GENERIC_WRITE):
+                    relations.append(build_relation(sid, 'GenericWrite', inherited=is_inherited))
+                    emitted_generic_write = True
 
-            if mask.has_priv(ACCESS_MASK.WRITE_DACL):
-                relations.append(build_relation(sid, 'WriteDacl', inherited=is_inherited))
+                if mask.has_priv(ACCESS_MASK.WRITE_DACL):
+                    relations.append(build_relation(sid, 'WriteDacl', inherited=is_inherited))
 
-            if mask.has_priv(ACCESS_MASK.WRITE_OWNER):
-                relations.append(build_relation(sid, 'WriteOwner', inherited=is_inherited))
+                if mask.has_priv(ACCESS_MASK.WRITE_OWNER):
+                    relations.append(build_relation(sid, 'WriteOwner', inherited=is_inherited))
 
             # --- Property writes ---
             if mask.has_priv(ACCESS_MASK.ADS_RIGHT_DS_WRITE_PROP):
-                if not ace_obj.acedata.has_flag(ACCESS_ALLOWED_OBJECT_ACE.ACE_OBJECT_TYPE_PRESENT):
-                    relations.append(build_relation(sid, 'GenericWrite', inherited=is_inherited))
+                if not has_obj_type:
+                    if not emitted_generic_write:
+                        relations.append(build_relation(sid, 'GenericWrite', inherited=is_inherited))
                 else:
                     obj_type = ace_obj.acedata.data.ObjectType
                     if _same_guid(obj_type, ADCS_PROPERTY_GUIDS["msPKI-Enrollment-Flag"]):
@@ -655,7 +791,7 @@ def parse_certtemplate_acl(entry, acl):
 
             # --- Extended rights (Enroll / AutoEnroll / AllExtendedRights) ---
             if mask.has_priv(ACCESS_MASK.ADS_RIGHT_DS_CONTROL_ACCESS):
-                if not ace_obj.acedata.has_flag(ACCESS_ALLOWED_OBJECT_ACE.ACE_OBJECT_TYPE_PRESENT):
+                if not has_obj_type:
                     relations.append(build_relation(sid, 'AllExtendedRights', inherited=is_inherited))
                 else:
                     obj_type = ace_obj.acedata.data.ObjectType
@@ -666,9 +802,6 @@ def parse_certtemplate_acl(entry, acl):
 
         elif ace_obj.ace.AceType == 0x00:
             # ACCESS_ALLOWED_ACE (no object type)
-            if not ace_obj.has_flag(ACE.INHERITED_ACE) and ace_obj.has_flag(ACE.INHERIT_ONLY_ACE):
-                continue
-
             mask = ace_obj.acedata.mask
 
             if mask.has_priv(ACCESS_MASK.GENERIC_ALL):
@@ -690,7 +823,7 @@ def parse_certtemplate_acl(entry, acl):
     return entry, relations
 
 
-def parse_pki_object_acl(entry, acl):
+def parse_pki_object_acl(entry, acl, objecttype_guid_map=None, entrytype=None):
     """
     Parse ACL for PKI objects (Enterprise CAs, Root CAs, AIA CAs, NTAuth stores).
     Extracts Owns, GenericAll, GenericWrite, WriteDacl, WriteOwner,
@@ -708,14 +841,17 @@ def parse_pki_object_acl(entry, acl):
 
     ignoresids = ["S-1-3-0", "S-1-5-18", "S-1-5-10"]
 
-    osid = str(sd.owner_sid)
-    if osid not in ignoresids:
-        relations.append(build_relation(osid, 'Owns', inherited=False))
+    if sd.owner_sid:
+        osid = str(sd.owner_sid)
+        if osid not in ignoresids:
+            relations.append(build_relation(osid, 'Owns', inherited=False))
 
     for ace_obj in getattr(sd.dacl, "aces", None) or []:
         if ace_obj.ace.AceType not in (0x00, 0x05):
             continue
         if ace_obj.acedata is None:
+            continue
+        if ace_obj.has_flag(ACE.INHERIT_ONLY_ACE):
             continue
 
         sid = str(ace_obj.acedata.sid)
@@ -725,30 +861,34 @@ def parse_pki_object_acl(entry, acl):
         is_inherited = ace_obj.has_flag(ACE.INHERITED_ACE)
 
         if ace_obj.ace.AceType == 0x05:
-            if not ace_obj.has_flag(ACE.INHERITED_ACE) and ace_obj.has_flag(ACE.INHERIT_ONLY_ACE):
+            if not _inherited_ace_applies(ace_obj, objecttype_guid_map, entrytype):
                 continue
 
             mask = ace_obj.acedata.mask
+            has_obj_type = ace_obj.acedata.has_flag(ACCESS_ALLOWED_OBJECT_ACE.ACE_OBJECT_TYPE_PRESENT)
+            emitted_generic_write = False
 
-            if mask.has_priv(ACCESS_MASK.GENERIC_ALL):
-                relations.append(build_relation(sid, 'GenericAll', inherited=is_inherited))
-                continue
+            if _object_ace_applies_to_class(ace_obj, objecttype_guid_map, entrytype):
+                if mask.has_priv(ACCESS_MASK.GENERIC_ALL):
+                    relations.append(build_relation(sid, 'GenericAll', inherited=is_inherited))
+                    continue
 
-            if mask.has_priv(ACCESS_MASK.GENERIC_WRITE):
-                relations.append(build_relation(sid, 'GenericWrite', inherited=is_inherited))
+                if mask.has_priv(ACCESS_MASK.GENERIC_WRITE):
+                    relations.append(build_relation(sid, 'GenericWrite', inherited=is_inherited))
+                    emitted_generic_write = True
 
-            if mask.has_priv(ACCESS_MASK.WRITE_DACL):
-                relations.append(build_relation(sid, 'WriteDacl', inherited=is_inherited))
+                if mask.has_priv(ACCESS_MASK.WRITE_DACL):
+                    relations.append(build_relation(sid, 'WriteDacl', inherited=is_inherited))
 
-            if mask.has_priv(ACCESS_MASK.WRITE_OWNER):
-                relations.append(build_relation(sid, 'WriteOwner', inherited=is_inherited))
+                if mask.has_priv(ACCESS_MASK.WRITE_OWNER):
+                    relations.append(build_relation(sid, 'WriteOwner', inherited=is_inherited))
 
             if mask.has_priv(ACCESS_MASK.ADS_RIGHT_DS_WRITE_PROP):
-                if not ace_obj.acedata.has_flag(ACCESS_ALLOWED_OBJECT_ACE.ACE_OBJECT_TYPE_PRESENT):
+                if not has_obj_type and not emitted_generic_write:
                     relations.append(build_relation(sid, 'GenericWrite', inherited=is_inherited))
 
             if mask.has_priv(ACCESS_MASK.ADS_RIGHT_DS_CONTROL_ACCESS):
-                if not ace_obj.acedata.has_flag(ACCESS_ALLOWED_OBJECT_ACE.ACE_OBJECT_TYPE_PRESENT):
+                if not has_obj_type:
                     relations.append(build_relation(sid, 'AllExtendedRights', inherited=is_inherited))
                 else:
                     obj_type = ace_obj.acedata.data.ObjectType
@@ -758,9 +898,6 @@ def parse_pki_object_acl(entry, acl):
                         relations.append(build_relation(sid, 'AutoEnroll', inherited=is_inherited))
 
         elif ace_obj.ace.AceType == 0x00:
-            if not ace_obj.has_flag(ACE.INHERITED_ACE) and ace_obj.has_flag(ACE.INHERIT_ONLY_ACE):
-                continue
-
             mask = ace_obj.acedata.mask
 
             if mask.has_priv(ACCESS_MASK.GENERIC_ALL):
@@ -801,6 +938,9 @@ class ADCSEnumerator(object):
         self.template_guids = {}
         self.template_guids_ready = False
         self._computer_sids_hydrated = False
+        self._ca_cert_pool = {}
+        self._root_certs_collected = False
+        self._aia_certs_collected = False
 
     # -----------------------------------------------------------------------
     # Public entry point
@@ -837,15 +977,18 @@ class ADCSEnumerator(object):
                 self.template_guids = loaded
             self.template_guids_ready = True
 
-        self._run_phase(
-            "enterprisecas", "enterprisecas.json", "enterprisecas", "Enterprise CAs",
-            lambda: self._enumerate_enterprisecas(pks_base, resolver, container_guid_cache))
+        # Enumerate Root CAs and AIA CAs before Enterprise CAs so their
+        # cACertificate values populate self._ca_cert_pool for certchain
+        # construction without extra LDAP queries.
         self._run_phase(
             "rootcas", "rootcas.json", "rootcas", "Root CAs",
             lambda: self._enumerate_rootcas(pks_base, resolver, container_guid_cache))
         self._run_phase(
             "aiacas", "aiacas.json", "aiacas", "AIA CAs",
             lambda: self._enumerate_aiacas(pks_base, resolver, container_guid_cache))
+        self._run_phase(
+            "enterprisecas", "enterprisecas.json", "enterprisecas", "Enterprise CAs",
+            lambda: self._enumerate_enterprisecas(pks_base, resolver, container_guid_cache))
         self._run_phase(
             "ntauthstores", "ntauthstores.json", "ntauthstores", "NTAuth stores",
             lambda: self._enumerate_ntauthstores(pks_base, resolver, container_guid_cache))
@@ -997,7 +1140,7 @@ class ADCSEnumerator(object):
         os.replace(partial, filename)
         return len(safe_rows)
 
-    def _attach_aces(self, obj, entry, parser, resolver, label):
+    def _attach_aces(self, obj, entry, parser, resolver, label, entrytype=None):
         props = obj.setdefault("Properties", {})
         props["objectguid"] = obj.get("ObjectIdentifier") or ""
         props["isaclprotected"] = False
@@ -1006,23 +1149,31 @@ class ADCSEnumerator(object):
         sd_data = _sd_bytes(ADUtils.get_entry_property(entry, "nTSecurityDescriptor", default=None, raw=True))
         if not sd_data:
             return
+        guid_map = getattr(self.addc, "objecttype_guid_map", None)
         try:
-            _, aces = parser(obj, sd_data)
+            _, aces = parser(obj, sd_data, guid_map, entrytype)
         except Exception:
             logging.warning("Could not parse the ACL on %s", label)
             return
         props["isaclprotected"] = bool(obj.get("IsACLProtected"))
-        props["doesanyacegrantownerrights"] = any(ace.get("sid") == "S-1-3-4" for ace in aces)
-        props["doesanyinheritedacegrantownerrights"] = any(
-            ace.get("sid") == "S-1-3-4" and ace.get("inherited") for ace in aces)
+        try:
+            raw_sd = SecurityDescriptor(BytesIO(sd_data))
+            does_any, does_inherited = check_owner_rights_aces(
+                raw_sd, entrytype=entrytype, objecttype_guid_map=guid_map)
+            props["doesanyacegrantownerrights"] = does_any
+            props["doesanyinheritedacegrantownerrights"] = does_inherited
+        except Exception:
+            props["doesanyacegrantownerrights"] = any(ace.get("sid") == "S-1-3-4" for ace in aces)
+            props["doesanyinheritedacegrantownerrights"] = any(
+                ace.get("sid") == "S-1-3-4" and ace.get("inherited") for ace in aces)
         try:
             obj["Aces"] = resolver.resolve_aces(aces)
         except Exception:
             logging.warning("Could not resolve ACEs on %s", label)
-            obj["Aces"] = aces
+            obj["Aces"] = []
 
-    def _record(self, results, obj, entry, parser, resolver, label):
-        self._attach_aces(obj, entry, parser, resolver, label)
+    def _record(self, results, obj, entry, parser, resolver, label, entrytype=None):
+        self._attach_aces(obj, entry, parser, resolver, label, entrytype=entrytype)
         if not obj.get("ObjectIdentifier"):
             logging.warning("Skipping %s because it has no objectGUID", label)
             return
@@ -1135,6 +1286,22 @@ class ADCSEnumerator(object):
             if found:
                 self.addomain.computersidcache.put(key, found)
                 return found
+        if self.addc.gcldap is None and len(self.addomain.gcs()) > 0:
+            self.addc.gc_connect()
+        if self.addc.gcldap is not None:
+            gc_entries = self.addc.search(
+                "(dNSHostName=%s)" % escape_filter_chars(key),
+                ["objectSid", "dNSHostName"],
+                search_base="",
+                use_gc=True,
+                generator=True,
+                progress_label="Enterprise CA host",
+            )
+            for entry in gc_entries:
+                found = ADUtils.get_entry_property(entry, "objectSid", "")
+                if found:
+                    self.addomain.computersidcache.put(key, found)
+                    return found
         logging.debug("Could not resolve hosting computer SID for %s", key)
         return ""
 
@@ -1145,15 +1312,50 @@ class ADCSEnumerator(object):
             raw = [raw] if raw else []
         return raw
 
+    def _register_ca_certs(self, raw_certs):
+        for raw in raw_certs:
+            info = _cert_chain_info(raw)
+            if info:
+                self._ca_cert_pool[info['thumbprint']] = info
+
+    def _ensure_parent_ca_certs(self, pks_base, need_aia=True):
+        """
+        Seed self._ca_cert_pool from AD when Root CAs or AIA CAs were skipped
+        on --resume so subordinate CA certchains still resolve completely.
+        """
+        if not self._root_certs_collected:
+            entries = self.addc.search(
+                "(objectClass=certificationAuthority)",
+                ["cACertificate"],
+                search_base="CN=Certification Authorities,%s" % pks_base,
+                generator=True,
+                progress_label="Root CA certs",
+            )
+            for entry in entries:
+                self._register_ca_certs(self._get_all_raw_certs(entry))
+            self._root_certs_collected = True
+        if need_aia and not self._aia_certs_collected:
+            entries = self.addc.search(
+                "(objectClass=certificationAuthority)",
+                ["cACertificate", "crossCertificatePair"],
+                search_base="CN=AIA,%s" % pks_base,
+                generator=True,
+                progress_label="AIA CA certs",
+            )
+            for entry in entries:
+                self._register_ca_certs(self._get_all_raw_certs(entry))
+                raw_cross = ADUtils.get_entry_property(entry, "crossCertificatePair", default=[], raw=True)
+                if not isinstance(raw_cross, list):
+                    raw_cross = [raw_cross] if raw_cross else []
+                for raw in raw_cross:
+                    self._register_ca_certs(_certs_in_pair(raw))
+            self._aia_certs_collected = True
+
     def _ca_cert_props(self, entry):
-        """Thumbprint, name, chain, CA basic constraints, and path length."""
+        """Thumbprint, name, full cert chain, CA basic constraints, and path length."""
         raws = self._get_all_raw_certs(entry)
-        chain = []
-        for raw in raws:
-            thumb = _cert_thumbprint(raw)
-            if thumb:
-                chain.append(thumb)
         first = raws[0] if raws else None
+        chain = _build_cert_chain(first, raws, self._ca_cert_pool)
         has_bc, path_len = _parse_basic_constraints(first) if first else (False, 0)
         thumb = chain[0] if chain else ""
         return thumb, thumb, chain, has_bc, path_len
@@ -1235,7 +1437,7 @@ class ADCSEnumerator(object):
                 "Properties": {
                     "domain": domain,
                     "name": _bh_name(name or cn, domain),
-                    "distinguishedname": dn,
+                    "distinguishedname": dn.upper(),
                     "domainsid": domain_sid,
                     "description": description,
                     "whencreated": whencreated,
@@ -1270,7 +1472,7 @@ class ADCSEnumerator(object):
                 "ContainedBy": self._build_contained_by(dn, container_cache),
             }
 
-            self._record(results, tmpl, entry, parse_certtemplate_acl, resolver, _text(name) or _text(cn) or dn)
+            self._record(results, tmpl, entry, parse_certtemplate_acl, resolver, _text(name) or _text(cn) or dn, entrytype='pki-certificate-template')
 
         self.template_guids_ready = True
         return results
@@ -1289,11 +1491,15 @@ class ADCSEnumerator(object):
             'description', 'flags',
         ]
 
-        entries = self.addc.search(
+        self._ensure_parent_ca_certs(pks_base, need_aia=True)
+
+        entries = list(self.addc.search(
             ldap_filter, attributes,
             search_base=search_base, generator=True, query_sd=True,
             progress_label="Enterprise CAs",
-        )
+        ))
+        for entry in entries:
+            self._register_ca_certs(self._get_all_raw_certs(entry))
 
         domain = self._get_domain_name()
         domain_sid = self._get_domain_sid()
@@ -1333,7 +1539,7 @@ class ADCSEnumerator(object):
                 "Properties": {
                     "domain": domain,
                     "name": _bh_name(name or cn, domain),
-                    "distinguishedname": dn,
+                    "distinguishedname": dn.upper(),
                     "domainsid": domain_sid,
                     "description": description,
                     "whencreated": whencreated,
@@ -1375,7 +1581,7 @@ class ADCSEnumerator(object):
                 "ContainedBy": self._build_contained_by(dn, container_cache),
             }
 
-            self._record(results, ca_obj, entry, parse_pki_object_acl, resolver, _text(name) or _text(cn) or dn)
+            self._record(results, ca_obj, entry, parse_pki_object_acl, resolver, _text(name) or _text(cn) or dn, entrytype='pki-enrollment-service')
 
         return results
 
@@ -1412,11 +1618,14 @@ class ADCSEnumerator(object):
             'nTSecurityDescriptor', 'cACertificate', 'whencreated', 'description',
         ]
 
-        entries = self.addc.search(
+        entries = list(self.addc.search(
             ldap_filter, attributes,
             search_base=search_base, generator=True, query_sd=True,
             progress_label="Root CAs",
-        )
+        ))
+        for entry in entries:
+            self._register_ca_certs(self._get_all_raw_certs(entry))
+        self._root_certs_collected = True
 
         domain = self._get_domain_name()
         domain_sid = self._get_domain_sid()
@@ -1436,7 +1645,7 @@ class ADCSEnumerator(object):
                 "Properties": {
                     "domain": domain,
                     "name": _bh_name(name, domain),
-                    "distinguishedname": dn,
+                    "distinguishedname": dn.upper(),
                     "domainsid": domain_sid,
                     "description": description,
                     "whencreated": whencreated,
@@ -1452,7 +1661,7 @@ class ADCSEnumerator(object):
                 "ContainedBy": self._build_contained_by(dn, container_cache),
             }
 
-            self._record(results, obj, entry, parse_pki_object_acl, resolver, _text(name) or dn)
+            self._record(results, obj, entry, parse_pki_object_acl, resolver, _text(name) or dn, entrytype='certification-authority')
 
         return results
 
@@ -1469,11 +1678,21 @@ class ADCSEnumerator(object):
             'whencreated', 'description',
         ]
 
-        entries = self.addc.search(
+        self._ensure_parent_ca_certs(pks_base, need_aia=False)
+
+        entries = list(self.addc.search(
             ldap_filter, attributes,
             search_base=search_base, generator=True, query_sd=True,
             progress_label="AIA CAs",
-        )
+        ))
+        for entry in entries:
+            self._register_ca_certs(self._get_all_raw_certs(entry))
+            raw_cross = ADUtils.get_entry_property(entry, 'crossCertificatePair', default=[], raw=True)
+            if not isinstance(raw_cross, list):
+                raw_cross = [raw_cross] if raw_cross else []
+            for raw in raw_cross:
+                self._register_ca_certs(_certs_in_pair(raw))
+        self._aia_certs_collected = True
 
         domain = self._get_domain_name()
         domain_sid = self._get_domain_sid()
@@ -1494,7 +1713,7 @@ class ADCSEnumerator(object):
                 "Properties": {
                     "domain": domain,
                     "name": _bh_name(name, domain),
-                    "distinguishedname": dn,
+                    "distinguishedname": dn.upper(),
                     "domainsid": domain_sid,
                     "description": description,
                     "whencreated": whencreated,
@@ -1512,7 +1731,7 @@ class ADCSEnumerator(object):
                 "ContainedBy": self._build_contained_by(dn, container_cache),
             }
 
-            self._record(results, obj, entry, parse_pki_object_acl, resolver, _text(name) or dn)
+            self._record(results, obj, entry, parse_pki_object_acl, resolver, _text(name) or dn, entrytype='certification-authority')
 
         return results
 
@@ -1555,7 +1774,7 @@ class ADCSEnumerator(object):
                 "Properties": {
                     "domain": domain,
                     "name": ("NTAUTHCERTIFICATES@%s" % domain).upper(),
-                    "distinguishedname": dn,
+                    "distinguishedname": dn.upper(),
                     "domainsid": domain_sid,
                     "certthumbprints": cert_thumbprints,
                     "description": description,
@@ -1567,6 +1786,6 @@ class ADCSEnumerator(object):
                 "ContainedBy": self._build_contained_by(dn, container_cache),
             }
 
-            self._record(results, obj, entry, parse_pki_object_acl, resolver, dn or "NTAuthCertificates")
+            self._record(results, obj, entry, parse_pki_object_acl, resolver, dn or "NTAuthCertificates", entrytype='certification-authority')
 
         return results

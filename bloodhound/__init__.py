@@ -22,7 +22,7 @@
 #
 ####################
 
-import os, sys, logging, argparse, getpass, time, re, textwrap
+import os, sys, logging, argparse, getpass, time, re, textwrap, ipaddress
 from zipfile import ZipFile
 from bloodhound.ad.domain import AD, ADDC
 from bloodhound.ad.authentication import ADAuthentication, enable_kerberos_socks, disable_kerberos_socks
@@ -62,9 +62,34 @@ class BloodHoundHelpFormatter(argparse.RawDescriptionHelpFormatter):
 
 def parse_host_port(value, default_port=None):
     """
-    Split a HOST:PORT string. If no port is present, default_port is used
-    (required unless default_port is given).
+    Split a HOST[:PORT] or [IPV6][:PORT] string. If no port is present,
+    default_port is used (required unless default_port is given).
     """
+    if value.startswith('['):
+        end = value.find(']')
+        if end == -1:
+            raise CollectionException('Invalid IPv6 address: %s' % value)
+        host = value[1:end]
+        rest = value[end + 1:]
+        if rest:
+            if not rest.startswith(':'):
+                raise CollectionException('Invalid address: %s' % value)
+            try:
+                return host, int(rest[1:])
+            except ValueError:
+                raise CollectionException('Invalid port in address: %s' % value)
+        if default_port is None:
+            raise CollectionException('Address %s requires an explicit port' % value)
+        return host, default_port
+    # Bare IPv6 literal without brackets (contains multiple colons)
+    if value.count(':') > 1:
+        try:
+            ipaddress.ip_address(value)
+        except ValueError:
+            raise CollectionException('Invalid address: %s' % value)
+        if default_port is None:
+            raise CollectionException('Address %s requires an explicit port' % value)
+        return value, default_port
     if ':' in value:
         host, port = value.rsplit(':', 1)
         try:
@@ -80,9 +105,18 @@ def is_ip_or_localhost(value):
     """
     True when value cannot be used as a Kerberos SPN hostname.
     """
-    if value.lower() in ('localhost', 'localhost.localdomain'):
+    if not value:
         return True
-    return re.match(r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$', value) is not None
+    clean = value.strip()
+    if clean.startswith('[') and clean.endswith(']'):
+        clean = clean[1:-1]
+    if clean.lower() in ('localhost', 'localhost.localdomain'):
+        return True
+    try:
+        ipaddress.ip_address(clean)
+        return True
+    except ValueError:
+        return False
 
 
 def _first_attr(value):
@@ -93,7 +127,7 @@ def _first_attr(value):
     return value
 
 
-def discover_dc_info(host, port, use_ldaps=False):
+def discover_dc_info(host, port, use_ldaps=False, ldaps_legacy_tls=False):
     """
     Read dnsHostName and defaultNamingContext from the target DC's RootDSE.
     Used with --target when no usable DC FQDN was supplied with -dc.
@@ -104,7 +138,10 @@ def discover_dc_info(host, port, use_ldaps=False):
 
     kwargs = dict(host=host, port=int(port), use_ssl=use_ldaps, get_info=ldap3.ALL, connect_timeout=10)
     if use_ldaps:
-        kwargs['tls'] = Tls(validate=ssl.CERT_NONE)
+        if ldaps_legacy_tls:
+            kwargs['tls'] = Tls(validate=ssl.CERT_NONE, version=ssl.PROTOCOL_TLSv1_2, ciphers='ALL:@SECLEVEL=0')
+        else:
+            kwargs['tls'] = Tls(validate=ssl.CERT_NONE)
     server = ldap3.Server(**kwargs)
     conn = ldap3.Connection(server, receive_timeout=20)
     dns_host = None
@@ -212,7 +249,7 @@ class BloodHound(object):
             started = ldap_search_count()
             self.pdc.get_domains('acl' in collect)
             logging.info('Domain lookup: %d LDAP searches', ldap_search_count() - started)
-        if 'trusts' in collect or 'acl' in collect or 'objectprops' in collect:
+        if 'trusts' in collect or 'acl' in collect or 'objectprops' in collect or 'container' in collect:
             trusts_enum = DomainEnumerator(self.ad, self.pdc)
             trusts_enum.resume = resume
             trusts_enum.dump_domain(collect,timestamp=timestamp,fileNamePrefix=fileNamePrefix)
@@ -490,10 +527,6 @@ def main():
                         dest='obf_basedn',
                         action='store',
                         help='BaseDN middleware chain, e.g. OX')
-    obfopts.add_argument('--obf-attrentries',
-                        dest='obf_attrentries',
-                        action='store',
-                        help='Attribute entries middleware chain')
     obfopts.add_argument('--obf-option',
                         dest='obf_option',
                         metavar='KEY=VALUE',
@@ -513,7 +546,6 @@ def main():
     obfopts.add_argument('--ldapx-filter', dest='obf_filter', help=argparse.SUPPRESS)
     obfopts.add_argument('--ldapx-attrlist', dest='obf_attrlist', help=argparse.SUPPRESS)
     obfopts.add_argument('--ldapx-basedn', dest='obf_basedn', help=argparse.SUPPRESS)
-    obfopts.add_argument('--ldapx-attrentries', dest='obf_attrentries', help=argparse.SUPPRESS)
     obfopts.add_argument('--ldapx-option', dest='obf_option', metavar='KEY=VALUE', action='append', help=argparse.SUPPRESS)
     obfopts.add_argument('--ldapx-target', dest='target', metavar='HOST:PORT', help=argparse.SUPPRESS)
     obfopts.add_argument('--ldapx-socks', dest='socks', metavar='URL', help=argparse.SUPPRESS)
@@ -566,7 +598,7 @@ def main():
     if args.throttle_jitter and throttle_ms is None:
         parser.error('--throttle-jitter requires --throttle')
 
-    has_obf = bool(args.obf_filter or args.obf_basedn or args.obf_attrlist or args.obf_attrentries)
+    has_obf = bool(args.obf_filter or args.obf_basedn or args.obf_attrlist)
     obfuscator = None
     if has_obf:
         warn_dangerous_attrlist(args.obf_attrlist)
@@ -576,7 +608,6 @@ def main():
                 filter_chain=args.obf_filter,
                 basedn_chain=args.obf_basedn,
                 attrlist_chain=args.obf_attrlist,
-                attrentries_chain=args.obf_attrentries,
                 options=options)
             install_ldapx_obfuscation(obfuscator)
         except ImportError:
@@ -623,7 +654,7 @@ def main():
                 if target_dc_fqdn is None or not args.domain:
                     logging.info('Reading RootDSE from %s:%d to discover the DC hostname', target_host, target_port)
                     try:
-                        dns_host, default_nc = discover_dc_info(target_host, target_port, args.use_ldaps)
+                        dns_host, default_nc = discover_dc_info(target_host, target_port, args.use_ldaps, args.ldaps_legacy_tls)
                     except Exception as e:
                         raise CollectionException('Could not read RootDSE from %s:%d: %s' % (target_host, target_port, e))
                     if target_dc_fqdn is None:
@@ -696,7 +727,7 @@ def main():
 
             # Override the detected DC / GC if specified
             if args.domain_controller:
-                if re.match(r'\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}', args.domain_controller):
+                if is_ip_or_localhost(args.domain_controller):
                     logging.error('The specified domain controller %s looks like an IP address, but requires a hostname (FQDN).\n'\
                                   'Use the -ns flag to specify a DNS server IP if the hostname does not resolve on your default nameserver.',
                                   args.domain_controller)
@@ -706,7 +737,7 @@ def main():
                 auth.set_kdc(args.domain_controller)
 
             if args.global_catalog:
-                if re.match(r'\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}', args.global_catalog):
+                if is_ip_or_localhost(args.global_catalog):
                     logging.error('The specified global catalog server %s looks like an IP address, but requires a hostname (FQDN).\n'\
                                   'Use the -ns flag to specify a DNS server IP if the hostname does not resolve on your default nameserver.',
                                   args.global_catalog)
@@ -718,6 +749,8 @@ def main():
                 loaded_tgt = auth.load_ccache()
                 loaded_tgs = False
                 spn_host = target_dc_fqdn or (args.domain_controller if args.domain_controller and not is_ip_or_localhost(args.domain_controller) else None)
+                if spn_host is None and ad.dcs():
+                    spn_host = ad.dcs()[0]
                 if spn_host:
                     loaded_tgs = auth.load_ldap_service_ticket(spn_host)
                 if not loaded_tgt and not loaded_tgs:
@@ -746,34 +779,25 @@ def main():
                        partition_ldap=args.partition_ldap)
         #If args --zip is true, the compress output
         if args.zip:
-            logging.info("Compressing output into " + timestamp + "bloodhound.zip")
-            # Get a list of files in the current dir
-            list_of_files = os.listdir(os.getcwd())
-            # Create handle to zip file with timestamp prefix
-            if(args.outputprefix!=None):
-                with ZipFile(args.outputprefix + "_" + timestamp + "bloodhound.zip",'w') as zip:
-                    # For each of those files we fetched
-                    for each_file in list_of_files:
-                        # Finished BloodHound JSON only. Leave the resume checkpoint on disk.
-                        if each_file == os.path.basename(resume.path):
-                            continue
-                        if each_file.startswith(args.outputprefix) and each_file.endswith("json"):
-                            # Write it to the zip
-                            zip.write(each_file)
-                            # Remove it from disk
-                            os.remove(each_file)
+            zip_prefix = resume.prefix if resume is not None else (args.outputprefix or '')
+            if zip_prefix:
+                zip_name = zip_prefix + "_" + timestamp + "bloodhound.zip"
+                expected_prefix = zip_prefix + "_" + timestamp
             else:
-                with ZipFile(timestamp + "bloodhound.zip",'w') as zip:
-                    # For each of those files we fetched
-                    for each_file in list_of_files:
-                        # Finished BloodHound JSON only. Leave the resume checkpoint on disk.
-                        if each_file == os.path.basename(resume.path):
-                            continue
-                        if each_file.startswith(timestamp) and each_file.endswith("json"):
-                            # Write it to the zip
-                            zip.write(each_file)
-                            # Remove it from disk
-                            os.remove(each_file)
+                zip_name = timestamp + "bloodhound.zip"
+                expected_prefix = timestamp
+            logging.info("Compressing output into " + zip_name)
+            list_of_files = os.listdir(os.getcwd())
+            with ZipFile(zip_name, 'w') as zip:
+                for each_file in list_of_files:
+                    # Finished BloodHound JSON only. Leave the resume checkpoint and incomplete backups on disk.
+                    if each_file == os.path.basename(resume.path):
+                        continue
+                    if re.search(r'\.incomplete(\.\d+)?\.json$', each_file):
+                        continue
+                    if each_file.startswith(expected_prefix) and each_file.endswith(".json"):
+                        zip.write(each_file)
+                        os.remove(each_file)
     except Exception:
         logging.exception('BloodHound failed')
         sys.exit(1)

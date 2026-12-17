@@ -137,6 +137,8 @@ class DomainEnumerator(object):
                 if ADUtils.is_filtered_container_child(ADUtils.get_entry_property(childentry, 'distinguishedName')):
                     continue
                 resolved_childentry = ADUtils.resolve_ad_entry(childentry)
+                if not resolved_childentry['objectid']:
+                    continue
                 out_object = {
                     "ObjectIdentifier": resolved_childentry['objectid'],
                     "ObjectType": resolved_childentry['type'],
@@ -145,7 +147,7 @@ class DomainEnumerator(object):
 
         if 'acl' in collect:
             resolver = AceResolver(self.addomain, self.addomain.objectresolver)
-            _, aces = parse_binary_acl(domain, 'domain', ADUtils.get_entry_property(domain_object, 'nTSecurityDescriptor'), self.addc.objecttype_guid_map)
+            _, aces = parse_binary_acl(domain, 'domain', ADUtils.get_entry_property(domain_object, 'nTSecurityDescriptor', raw=True), self.addc.objecttype_guid_map)
             domain['Aces'] = resolver.resolve_aces(aces)
 
         if 'trusts' in collect:
@@ -164,9 +166,12 @@ class DomainEnumerator(object):
                     link = dict()
                     link['IsEnforced'] = option == 2
                     try:
-                        link['GUID'] = self.addomain.get_dn_from_cache_or_ldap(gplink_dn.upper())['ObjectIdentifier']
+                        resolved_link = self.addomain.get_dn_from_cache_or_ldap(gplink_dn.upper())
+                        link['GUID'] = resolved_link['ObjectIdentifier']
+                        if not link['GUID']:
+                            continue
                         domain['Links'].append(link)
-                    except TypeError:
+                    except (TypeError, KeyError):
                         logging.warning('Could not resolve GPO link to {0}'.format(gplink_dn))
 
         # Single domain only
